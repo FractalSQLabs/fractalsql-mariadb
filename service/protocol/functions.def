@@ -91,6 +91,7 @@ X(fractal_t2s_config, STR, r)
 X(fractal_t2s_generate, STR, e)
 X(fractal_t2s_review, STR, e)
 X(fractal_t2s_check_allowlist, STR, r)
+X(fractal_t2s_references, STR, r)
 /* Per-session configuration overlay (fractalsql_config.h). The set /
  * reset pair mutates the daemon's per-session overlay, so it is
  * stateful; the reads are pure. */

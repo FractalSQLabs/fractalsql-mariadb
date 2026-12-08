@@ -225,6 +225,10 @@ you'd treat any NL→SQL surface:
   [`docs/text-to-sql-setup.md`](text-to-sql-setup.md))
   gates which statement classes the pipeline may emit; keep it at the
   default `select` unless the workload genuinely needs writes.
+- **List the stored functions the agent may use.** Generated SQL cannot call
+  a stored function, directly or through a view, unless it is named in
+  `t2s_allowed_routines` in `fractalsqld.conf`; see
+  [Stored functions in generated SQL](text-to-sql-setup.md#stored-functions-in-generated-sql).
 - **No Row-Level Security.** MariaDB has no native RLS.
   If the agent's context subquery must be scoped per-tenant/per-user, that
   filtering has to live in the SQL itself (a `WHERE` clause, a view), not

@@ -446,7 +446,10 @@ SELECT @result;
 `fractal_sql_agent`/`fractal_text_to_sql`. A question that can only be
 answered by a disallowed statement type (e.g. an UPDATE, with the default
 `allowed_statements=select`) returns an `execution_status` of `"failed"`
-with the real rejection reason, never silently executes it anyway.
+with the real rejection reason, never silently executes it anyway. The same
+happens to a statement that calls a stored function, directly or through a view,
+unless the operator listed the function in `t2s_allowed_routines` (see
+[Stored functions in generated SQL](text-to-sql-setup.md#stored-functions-in-generated-sql)).
 
 **`p_auto_execute` is required, and `FALSE` is the safe choice.** Running
 LLM-generated SQL is an explicit, per-call decision at every layer — the

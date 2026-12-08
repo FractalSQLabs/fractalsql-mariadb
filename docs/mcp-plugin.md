@@ -303,9 +303,10 @@ connection; the daemon key governs these admin tools. Don't conflate them.
 Reload semantics carried through verbatim: provider keys (`reasoning_url`,
 `embed_url`, models, think settings, `t2s_*`) reload live but apply on the tier's
 NEXT call -- a reload never performs a plugin/library load itself;
-`socket_path`/`hmac_key_file` are refused at reload (startup-only); the enterprise
+`socket_path`/`hmac_key_file` are refused at reload (startup-only);
+`t2s_allowed_routines` (what generated SQL may call) and the enterprise
 keys (`enterprise_lib`, ledger path/key, signature posture) are refused as MCP
-tool-call input at all -- enabling/disabling the enterprise tier is an operator action
+tool-call input at all -- changing them is an operator action
 against the daemon's config, not a remote call.
 
 #### Path-shaped configuration values are refused, at both ends
@@ -386,7 +387,7 @@ connection re-point the shared daemon:
 | `reasoning_url`, `embed_url`, `think_native_url` | where the daemon's outbound traffic (and its bearer token) goes -- a session that could re-point the URL could exfiltrate the operator's token |
 | `reasoning_token`, `enterprise_ledger_key` | the operator's own credentials -- a session never reads or replaces them |
 | `reasoning_allow_plaintext`, `enterprise_require_signature` | transport-posture flags the operator set deliberately |
-| `think_provider`, `t2s_allowed_statements` | routing and capability widening |
+| `think_provider`, `t2s_allowed_statements`, `t2s_allowed_routines` | routing and capability widening |
 
 A secret's value is never returned: `fractal_config_get` reports
 `'<redacted>'` when it is configured and `'<unset>'` when it is not.
@@ -397,8 +398,8 @@ config file and text in the overlay, so `"value"` is a STRING on every read (or
 (`"8192"`) comes back as the string `"8192"`, not as the number `8192`. A
 client therefore never has to handle two shapes of the same field.
 
-**The read path refuses the enterprise tier's keys by name.**
-`fractal_config_get` refuses `enterprise_lib`,
+**The read path refuses the operator-only keys by name.**
+`fractal_config_get` refuses `t2s_allowed_routines`, `enterprise_lib`,
 `enterprise_ledger_path`, `enterprise_ledger_key` and
 `enterprise_require_signature` with an "operator territory" error, even though
 the engine's SQL surface will hand the effective value of every non-secret key
@@ -721,7 +722,10 @@ least-privilege and allowed-statements warnings inline.
   otherwise healthy server. A path the server does not serve is **terminal**: the
   `404` is the whole answer, the request is not dispatched, and no tool runs.
 - **Cancellation**: a `$/cancel` (the "Stop" button) aborts the DB-side work
-  (`KILL QUERY` against this connection) and never delivers a late result.
+  (`KILL QUERY` against this connection) and never delivers a late result. It
+  reaches only the call the cancelling client made: the in-flight calls are
+  keyed by the client and the request id together, so two clients using the
+  same request id do not interfere with each other.
 - **Retry tiers**: every tool definition carries `x-fractalsql-retry-tier`
   (`pure` / `stateful` / `no-retry`) mirroring the shim's own classification, so a
   smart orchestrator knows which calls are safe to re-issue itself after a transport

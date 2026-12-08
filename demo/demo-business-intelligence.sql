@@ -63,6 +63,7 @@ CREATE TABLE bi_orders (
 ) COMMENT = 'Order history; total_cents is order value in cents';
 
 -- Five RFM archetypes, each roughly in [-0.8, 0.8].
+DROP TEMPORARY TABLE IF EXISTS bi_archetypes;
 CREATE TEMPORARY TABLE bi_archetypes (segment VARCHAR(32) PRIMARY KEY, r DOUBLE, f DOUBLE, m DOUBLE, n_customers INT);
 INSERT INTO bi_archetypes (segment, r, f, m, n_customers) VALUES
     ('Champions',        -0.7,  0.7,  0.7, 14),

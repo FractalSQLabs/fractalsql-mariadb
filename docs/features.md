@@ -178,7 +178,9 @@ relies on two primary guardrails:
    in `fractalsqld.conf` and it reloads live -- a conf setting, not a
    per-role setting under any spelling) strictly limits the types of
    SQL the pipeline can generate (e.g., preventing `DROP TABLE` even if the
-   LLM suggests it).
+   LLM suggests it). Stored functions are refused too, whether called
+   directly or through a view, unless the operator listed them in
+   `t2s_allowed_routines`.
 
 ---
 

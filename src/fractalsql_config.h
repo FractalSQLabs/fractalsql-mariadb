@@ -40,7 +40,7 @@
  *   reasoning_allow_plaintext, enterprise_require_signature
  *       -- posture flags the operator set deliberately (plaintext
  *          transport, signature enforcement).
- *   think_provider, t2s_allowed_statements
+ *   think_provider, t2s_allowed_statements, auto_execute, t2s_allowed_routines
  *       -- routing / capability widening.
  *
  * WHAT A SESSION MAY OVERRIDE: the tuning keys -- the model names,
@@ -95,6 +95,8 @@ enum {
     FSQL_CFG_T2S_MAX_ATTEMPTS,
     FSQL_CFG_T2S_ALLOWED_STATEMENTS,
     FSQL_CFG_T2S_USE_REVIEW,
+    FSQL_CFG_AUTO_EXECUTE,      /* operator only: off, on or strict */
+    FSQL_CFG_T2S_ALLOWED_ROUTINES,   /* operator only: the stored functions generated SQL may call */
     FSQL_CFG_ENTERPRISE_LIB,
     FSQL_CFG_ENTERPRISE_LEDGER_PATH,
     FSQL_CFG_ENTERPRISE_LEDGER_KEY,

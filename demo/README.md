@@ -246,6 +246,10 @@ not the recommended starting point. Reasoning config is fixed per
 `mariadbd` process: restart with a different `FRACTALSQL_HTTP_MODEL`
 to compare a different model, then re-run Parts 1–4 from scratch.
 
+**Running generated SQL.** A kit that runs a generated statement asks for it in the call (`p_auto_execute` TRUE).
+The operator setting `auto_execute` in `fractalsqld.conf` can refuse that request (`off`) or refuse a statement that
+calls the model (`strict`); the default, `on`, runs it. See [Running generated SQL](../docs/text-to-sql-setup.md#running-generated-sql).
+
 ## Industry vertical demos
 
 Forty-two runnable walkthroughs — twenty-seven **domain kits** and fifteen

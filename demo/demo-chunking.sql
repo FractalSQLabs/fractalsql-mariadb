@@ -22,6 +22,24 @@ SELECT j.no, j.chunk
                   '$[*]' COLUMNS (no INT PATH '$.no', chunk TEXT PATH '$.text')) j;
 
 -- === 2. A vectorizer that chunks ===
+-- A vectorizer and an index can outlive their tables, so remove any left by an earlier run.
+DELIMITER $$
+BEGIN NOT ATOMIC
+    DECLARE v_id BIGINT DEFAULT NULL;
+    SELECT MAX(id) INTO v_id FROM fractal_vectorizers
+     WHERE source_table = 'chunk_demo_docs_chunks' AND text_col = 'chunk_text' AND embedding_col = 'embedding';
+    IF v_id IS NOT NULL THEN
+        CALL fractal_vectorizer_drop(v_id);
+    END IF;
+    -- the index catalog is created with the first index
+    IF EXISTS (SELECT 1 FROM information_schema.tables
+                WHERE table_schema = DATABASE() AND table_name = 'fractal_index_meta') THEN
+        IF EXISTS (SELECT 1 FROM fractal_index_meta WHERE name = 'chunk_demo_docs_chunks_embedding') THEN
+            CALL fractal_index_drop('chunk_demo_docs_chunks_embedding', @dropped);
+        END IF;
+    END IF;
+END$$
+DELIMITER ;
 DROP TABLE IF EXISTS chunk_demo_docs_chunks;
 DROP TABLE IF EXISTS chunk_demo_docs;
 CREATE TABLE chunk_demo_docs (id BIGINT PRIMARY KEY, title VARCHAR(100), body TEXT);

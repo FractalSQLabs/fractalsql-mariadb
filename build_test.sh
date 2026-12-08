@@ -325,6 +325,21 @@
 #                        NULL, an empty string, a huge number, a malformed
 #                        JSON fragment, an argument dropped, an extra
 #                        argument; the daemon may not crash
+#   88  work_limits    the host's work limits: the engine holds them
+#                        process-wide and reads them once, when the
+#                        extension is loaded, so they are set in the
+#                        server's environment and the server is restarted
+#                        to pick them up. A lowered limit refuses the
+#                        search it would otherwise run.          ~20s
+#   89  work_limits_raise  a work limit RAISED from the environment is the
+#                        limit in force: the fingerprint call the default
+#                        limit refuses (n_bits x dim past 2^28) is answered
+#                        under a raised limit (2^30), and a value the
+#                        engine refuses leaves the default standing.  ~20s
+#   90  work_limit_record  the work limits in force are recorded in the
+#                        audit chain: one entry per limit whose value
+#                        differs from its default, naming the limit, the
+#                        value, the default and the ceiling.       ~20s
 #   60  scripted_replies  tests/scripted_reasoning_plugin.c returns
 #                        scripted replies (normal, empty, an error code, no
 #                        summary at all, past the 16 MiB limit): fractal_
@@ -384,7 +399,9 @@
 # Gate sets:
 #   QUICK   = 01 02
 #   DEFAULT = 01 02 03 04 05 06 07 08 10 11 12 13 14 15 16 17 18 19 20
-#             21 22 23 24 25 26 29 31 32 33 34 35 36 39
+#             21 22 23 24 25 26 29 31 32 33 34 35 36 39 40 41 42 43 44 45
+#             47 48 49 50 51 52 53 54 55 56 58 59 60 61 62 63 66 68 69 70
+#             71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89
 #   FUZZ    = 30                                       --fuzz runs ONLY gate 30 -- no cluster, standalone
 #   FAULT   = 37 38 57                                  --fault runs DEFAULT, then ADDS gates 37, 38 and 57 after it
 #                                                       (37 restarts fractalsqld hundreds of times on top of
@@ -494,7 +511,7 @@ cd "$HERE"
 
 TMPROOT="$(cd /tmp && pwd -P)"
 
-DEFAULT_GATES=(01 02 03 04 05 06 07 08 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 29 31 32 33 34 35 36 39 40 41 42 43 44 45 47 48 49 50 51 52 53 54 55 56 58 59 60 61 62 63 66 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87)
+DEFAULT_GATES=(01 02 03 04 05 06 07 08 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 29 31 32 33 34 35 36 39 40 41 42 43 44 45 47 48 49 50 51 52 53 54 55 56 58 59 60 61 62 63 66 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90)
 QUICK_GATES=(01 02)
 FUZZ_GATES=(30 67)
 FAULT_GATES=(37 38 57 64 65)
@@ -2479,6 +2496,9 @@ gate_33_conf_gate() {
     "t2s_max_attempts = 15|t2s_max_attempts: must be an integer in \\[1,10\\] (got 15)" \
     "think_num_ctx = nonsense|think_num_ctx: must be an integer in \\[1,10000000\\] (got -1)" \
     "reasoning_url = |reasoning_url: value must not be empty" \
+    "auto_execute = sometimes|auto_execute: must be" \
+    "t2s_allowed_routines = app.price, everything|t2s_allowed_routines: must be" \
+    "t2s_allowed_routines = app.*|t2s_allowed_routines: must be" \
     "t2s_allowed_statements = delete|t2s_allowed_statements: must be"; do
     bad_key="${spec%%|*}"; bad_msg="${spec#*|}"
     L=$(log_mark)
@@ -3909,6 +3929,15 @@ gate_31_sql_agent_savepoint() {
   [ "$cnt" = "2" ] \
     && pass "31 sql_agent_savepoint: both the prior commit (id=99) and the first call's write (id=1) survive -- no phantom rows from the two rolled-back calls" \
     || fail "31 sql_agent_savepoint: expected exactly 2 surviving rows (id=1,99), COUNT(*)=$cnt"
+
+  # The same two outcomes under autocommit (the client default) with no transaction open, where a SAVEPOINT does not
+  # last: a successful write is reported as executed and a failed one as execution_failed, each as it really happened.
+  "${MARIADB[@]}" -e "DELETE FROM bt_sql_agent_sp WHERE id = 1;" >/dev/null 2>&1
+  local call="CALL fractal_sql_agent('FRACTALSQL_BT_GATE31_MARKER insert one canary row', '[\"bt_sql_agent_sp\"]', 1, TRUE, @s, @st, @r); SELECT CONCAT_WS('|', @st, (SELECT COUNT(*) FROM bt_sql_agent_sp));"
+  local ac; ac=$("${MARIADB[@]}" -N -e "$call $call" 2>&1 | tr '\n' ' ')
+  [ "$ac" = "executed|2 execution_failed|2 " ] \
+    && pass "31 sql_agent_savepoint: under autocommit a write reports executed and a colliding one execution_failed, and the table agrees" \
+    || fail "31 sql_agent_savepoint: autocommit calls expected 'executed|2 execution_failed|2', got '$ac'"
 
   "${MARIADB[@]}" -e "DROP TABLE IF EXISTS bt_sql_agent_sp;" >/dev/null 2>&1
   unset FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS
@@ -6961,8 +6990,8 @@ gate_49_config_overlay() {
   # each key's type and whether a session may override it.
   keys=$("${MARIADB[@]}" -N -e "SELECT fractal_config_keys();" 2>&1)
   nkeys=$(echo "$keys" | grep -o '"name":' | wc -l | tr -d ' ')
-  if [ "$nkeys" = "21" ]; then
-    pass "49 config_overlay: keys() lists all 21 configuration keys"
+  if [ "$nkeys" = "23" ]; then
+    pass "49 config_overlay: keys() lists all 23 configuration keys"
   else
     fail "49 config_overlay: keys() listed $nkeys keys (expected 21): $keys"
   fi
@@ -7580,6 +7609,24 @@ gate_52_validators() {
   done
   rb_conf_set t2s_allowed_statements ""
   rb_fsq_reload >/dev/null
+
+  # --- auto_execute: strict refuses a statement to be run that calls the model; off refuses a request to run.
+  local model_sql="'SELECT fractal_reason(1, ''q'', ''{}'')'" got
+  local verdict="SELECT CONCAT(fractal_config_get('auto_execute', CONNECTION_ID()), '|', IF(fractal_t2s_check_allowlist($model_sql, TRUE) IS NULL, 'pass', 'refused'), '|', IF(fractal_t2s_check_allowlist($model_sql, FALSE) IS NULL, 'pass', 'refused'));"
+  for mode in on strict off; do
+    rb_conf_set auto_execute "$mode"
+    rb_fsq_reload >/dev/null
+    got=$("${MARIADB[@]}" -N -e "$verdict" </dev/null 2>&1)
+    local want="$mode|pass|pass"; [ "$mode" = strict ] && want="strict|refused|pass"
+    [ "$got" = "$want" ] && pass "52 validators: auto_execute = $mode judges a model-calling statement as specified" \
+      || fail "52 validators: auto_execute = $mode expected '$want', got '$got'"
+  done
+  got=$("${MARIADB[@]}" -N -e "CALL fractal_sql_agent('q', NULL, 1, TRUE, @s, @st, @r);" </dev/null 2>&1)
+  case "$got" in *"execution is disabled"*) pass "52 validators: auto_execute = off refuses a request to run" ;; *) fail "52 validators: auto_execute = off: ${got:0:200}" ;; esac
+  rb_conf_set auto_execute ""
+  rb_fsq_reload >/dev/null
+  got=$("${MARIADB[@]}" -N -e "SELECT fractal_config_get('auto_execute', CONNECTION_ID());" </dev/null 2>&1)
+  [ "$got" = on ] && pass "52 validators: auto_execute removed from the configuration is on again" || fail "52 validators: default auto_execute: '$got'"
 
   # --- the audit-log payload check (needs the enterprise core and a ledger).
   if [ -z "$lib" ]; then
@@ -8341,6 +8388,36 @@ pas|pas|pas|pas
   else
     fail "60 scripted_replies: $bad problem(s) across $cases replies, first: $first_bad"
   fi
+
+  # The stored functions generated SQL may call (t2s_allowed_routines): with a list, then without the key.
+  local py; py="$(mcp_python)"
+  if [ -z "$py" ]; then
+    skip "60 scripted_replies: t2s_allowed_routines (no python3 on PATH)"
+  else
+    local mode list out json
+    json="$("$py" -c 'import json,sys;print(json.dumps(sys.argv[1:]))' "${MARIADB[@]}" -N)"
+    for mode in listed empty; do
+      list=""; [ "$mode" = listed ] && list="fsql_rt.f_ok, fsql_rt.AGG_SUM"
+      rb_conf_set t2s_allowed_routines "$list"
+      if ! FSQL_SCRIPTED_REPLY="$W/reply" rb_daemon_restart; then
+        fail "60 scripted_replies: the daemon did not restart with t2s_allowed_routines ($mode)"; continue
+      fi
+      out=$(FSQL_MARIADB_JSON="$json" FSQL_SCRIPTED_REPLY="$W/reply" "$py" -I "$HERE/tests/mdb_t2s_routines.py" "$mode" 2>&1)
+      if [[ "$out" == *" 0 failed"* ]]; then
+        pass "60 scripted_replies: ${out##*$'\n'} (t2s_allowed_routines, $mode)"
+      else
+        printf '%s\n' "$out" | tail -25 | sed 's/^/    /' >&2; fail "60 scripted_replies: t2s_allowed_routines ($mode): see the output above"
+      fi
+    done
+    # A configuration line too long to read whole is refused, not clipped.
+    printf 't2s_allowed_routines = fsql_rt.%s\n' "$(printf 'a%.0s' $(seq 1 9000))" >> "$FSQD_CONF"
+    got=$(rb_fsq_reload)
+    case "$got" in
+      *"reload failed"*) pass "60 scripted_replies: a configuration line longer than the reader takes is refused" ;;
+      *) fail "60 scripted_replies: an over-long configuration line was accepted: ${got:0:200}" ;;
+    esac
+    rb_conf_set t2s_allowed_routines ""
+  fi
   rm -rf "$W"
   rb_reset_daemon
 }
@@ -8827,6 +8904,13 @@ gate_71_ledger_env() {
   rm -f "$ledger_path" "$mock_so"
   cc -shared -fPIC -std=c99 -I"$HERE/include/$(fsql_ent_platform_dir)" -I"$HERE/include" tests/mock_enterprise_core.c -o "$mock_so" 2>/tmp/fractalsql_bt_gate71_build.log \
     || { cat /tmp/fractalsql_bt_gate71_build.log >&2; fail "71 ledger_env: mock .so failed to build"; return; }
+  # Each round exports its own values and unsets them again at the end of
+  # the round. Unsetting FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE leaves it
+  # ABSENT, and absent is the product default: a signature required. Every
+  # fixture in this file is an unsigned mock, so a later gate that needs one
+  # loaded would have it refused and the gate would fail for want of the
+  # opt-out this file exports at the top. Put it back.
+  local sig_baseline="${FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE}"
   for round in "FRACTALSQL_LEDGER_MAX_BYTES=300 FSQL_LEDGER_ANCHOR_LOG=stderr FSQL_AUDIT_REDACT=hash FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0" \
                "FRACTALSQL_LEDGER_MAX_BYTES=abc FSQL_LEDGER_ANCHOR_LOG=syslog FSQL_AUDIT_REDACT=truncate FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=1" \
                "FRACTALSQL_LEDGER_MAX_BYTES=0 FSQL_LEDGER_ANCHOR_LOG=bogus FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0 TMPDIR=" \
@@ -8996,6 +9080,7 @@ SQL
     esac
     for kv in $round; do unset "${kv%%=*}"; done
   done
+  export FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE="$sig_baseline"
   unset FRACTALSQL_ENTERPRISE_LIB FRACTALSQL_ENTERPRISE_LEDGER_PATH
   rm -rf "$ledger_path" "$ledger_path.head" "$ledger_path.head.tmp" "$ledger_path.csv" "$mock_so"
   mdb_teardown >/dev/null 2>&1
@@ -9021,7 +9106,7 @@ gate_75_multimodal_edge() {
     || { cat /tmp/fractalsql_bt_gate75_build.log >&2; fail "75 multimodal_edge: mock .so failed to build"; return; }
   mdb_teardown >/dev/null 2>&1
   export FRACTALSQL_ENTERPRISE_LIB="$mock_so" FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0 FSQL_MOCK_ENT_FAIL="$sentinel" FSQL_MOCK_ENT_ZERO_FOUND="$zero"
-  mdb_setup "$MDB_MAJOR" >/dev/null 2>&1 || { fail "75 multimodal_edge: the server did not start"; unset FRACTALSQL_ENTERPRISE_LIB FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE FSQL_MOCK_ENT_FAIL FSQL_MOCK_ENT_ZERO_FOUND; mdb_setup "$MDB_MAJOR" >/dev/null 2>&1; return; }
+  mdb_setup "$MDB_MAJOR" >/dev/null 2>&1 || { fail "75 multimodal_edge: the server did not start"; unset FRACTALSQL_ENTERPRISE_LIB FSQL_MOCK_ENT_FAIL FSQL_MOCK_ENT_ZERO_FOUND; export FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE="${FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE:-0}"; mdb_setup "$MDB_MAJOR" >/dev/null 2>&1; return; }
   cat > "$sqlf" <<'SQL'
 SELECT fractal_optimize_portfolio_multimodal('1,2', '1,0,0,1', 1, 2, 0.5, 0.5, 42);
 SELECT fractal_optimize_portfolio_multimodal('1,2', '1,0,0,1', 1, 1, 0.5, 0.5, 42);
@@ -9074,7 +9159,12 @@ SQL
   alive=$("${MARIADB[@]}" -N -e "SELECT 1;" 2>&1)
   [ "$alive" = "1" ] && pass "75 multimodal_edge: the server answered $n optimizer calls three times over (core working, core failing, core finding nothing)" \
                      || fail "75 multimodal_edge: the server did not survive (alive=$alive)"
-  unset FRACTALSQL_ENTERPRISE_LIB FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE FSQL_MOCK_ENT_FAIL FSQL_MOCK_ENT_ZERO_FOUND
+  unset FRACTALSQL_ENTERPRISE_LIB FSQL_MOCK_ENT_FAIL FSQL_MOCK_ENT_ZERO_FOUND
+  # Unsetting FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE would leave it
+  # ABSENT, and absent is the product default: a signature required. The
+  # fixtures here and in the later gates are unsigned mocks, so the
+  # opt-out this file exports at the top has to survive the gate.
+  export FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE="${FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE:-0}"
   rm -f "$sqlf" "$mock_so" "$sentinel" "$zero"
   mdb_teardown >/dev/null 2>&1
   mdb_setup "$MDB_MAJOR" >/dev/null 2>&1
@@ -9227,7 +9317,7 @@ SQL
 }
 
 # 73 config_matrix: every configuration key through both ways of setting it (src/fractalsql_config.c). Part 1: the SQL functions fractal_config_set / _get
-# for all 21 keys with 216 values (accepted, wrong type, out of range, too long, empty, prefixed and upper-cased names, unknown keys), asserted by verdict:
+# for all 23 keys with 224 values (accepted, wrong type, out of range, too long, empty, prefixed and upper-cased names, unknown keys), asserted by verdict:
 # OK stored, D daemon-wide setting a session may not change, L too long, U unknown key, I not an integer, R out of range, B not a boolean; a stored
 # value reads back as it was set. Part 2: the daemon's own conf file, where the daemon-wide keys DO get set -- the path rules (relative, "..", drive
 # letter, UNC, root, spaces, empty), the integer, boolean, enum and string keys, unknown keys and malformed lines -- each applied with a reload; the
@@ -9477,6 +9567,145 @@ gate_85_oom_sweep() {
 # 86 kit_mutation: every kit statement re-run with one literal swapped for an awkward value and with its argument list changed
 # (tests/mdb_kit_mutation.py): NULL, an empty string, a huge number, a malformed JSON fragment, an argument dropped, an extra
 # argument. The daemon may not crash.
+# 88 work_limits: the host's work limits. The engine holds them
+# process-wide and reads them once, when the extension is loaded, so
+# they are set in the server's environment and the server is restarted
+# to pick them up.
+# 90 work_limit_record: the work limits in force are recorded in the audit chain, so a change of a bound
+# is attributable from the chain alone: one entry per limit whose value differs from its default, naming
+# the limit, the value, the default and the ceiling. The record is written with the first entry the chain
+# takes.
+gate_90_work_limit_record() {
+  fsql_ent_resolve || { fail "90 work_limit_record: no enterprise library (the mock core did not build)"; return; }
+  local ledger_path="$HERE/.gate90_ledger.dat"
+  rm -f "$ledger_path" "$ledger_path.csv" "$ledger_path.head"
+
+  mdb_teardown
+  export FRACTALSQL_ENTERPRISE_LIB="$ENT_SO"
+  export FRACTALSQL_ENTERPRISE_LEDGER_PATH="$ledger_path"
+  # The mock enterprise core is unsigned, so the signature requirement has
+  # to be off for this gate: absent means "a signature required", the
+  # library is then refused, and the chain never takes an entry for the
+  # limits to be recorded in.
+  export FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0
+  # A raised limit, so the record has something to say: the library reads the limits once, when it is
+  # loaded, so the server is restarted with the variable.
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824
+  mdb_setup "$MDB_MAJOR" >/dev/null 2>&1
+  local setup_rc=$?
+  if [ "$setup_rc" -ne 0 ]; then
+    unset FRACTALSQL_ENTERPRISE_LIB FRACTALSQL_ENTERPRISE_LEDGER_PATH FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    fail "90 work_limit_record: restart with the enterprise library set failed (rc=$setup_rc)"
+    mdb_setup "$MDB_MAJOR" >/dev/null 2>&1
+    return
+  fi
+  # The first entry the chain takes carries the limits in force.
+  "${MARIADB[@]}" -N -e "SELECT fractal_audit_log('decision','{\"a\":1}');" >/dev/null 2>&1
+  if grep -aFq '"type":"work_limit"' "$ledger_path" 2>/dev/null; then
+    pass "90 work_limit_record: the work limits in force are recorded in the audit chain"
+  else
+    fail "90 work_limit_record: the chain holds no work_limit record"
+  fi
+  if grep -aFq '"limit":"fingerprint_work","value":1073741824,"default":268435456,"ceiling":4294967296' "$ledger_path" 2>/dev/null; then
+    pass "90 work_limit_record: the record names the limit, the value, the default and the ceiling"
+  else
+    fail "90 work_limit_record: the record does not name the bounds"
+  fi
+  # a plain server for the gates that follow
+  unset FRACTALSQL_ENTERPRISE_LIB FRACTALSQL_ENTERPRISE_LEDGER_PATH FRACTALSQL_FINGERPRINT_WORK_LIMIT
+  export FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0
+  mdb_teardown
+  mdb_setup "$MDB_MAJOR" >/dev/null 2>&1
+  rm -f "$ledger_path" "$ledger_path.csv" "$ledger_path.head"
+}
+
+gate_88_work_limits() {
+  local r
+  local q="SELECT fractal_sfs_converge('[[1,0],[0,1],[0.6,0.8]]', '[0.6,0.8]', 3, '{\"iterations\":50,\"population_size\":30}');"
+  # the default limit allows the search
+  r=$("${MARIADB[@]}" -N -e "$q" 2>&1)
+  if grep -q '"best_point"' <<< "$r"; then
+    pass "88 work_limits: the default limit allows the search"
+  else
+    fail "88 work_limits: the default limit refused the search: ${r:0:160}"
+  fi
+  # a lowered limit refuses it: the server is restarted with the variable
+  export FRACTALSQL_SEARCH_WORK_LIMIT=1
+  if ! mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"; then
+    fail "88 work_limits: could not restart the server with FRACTALSQL_SEARCH_WORK_LIMIT=1"
+    unset FRACTALSQL_SEARCH_WORK_LIMIT
+    mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"
+    return 0
+  fi
+  # A UDF that refuses answers NULL on this host, as every UDF argument error
+  # does; the reason goes to the server's log, not to the client.
+  r=$("${MARIADB[@]}" -N -e "$q" 2>&1)
+  if [ "$r" = "NULL" ]; then
+    pass "88 work_limits: a lowered work limit refuses the search"
+  else
+    fail "88 work_limits: a lowered work limit did not refuse the search: ${r:0:160}"
+  fi
+  # restore a clean server environment for the later gates
+  unset FRACTALSQL_SEARCH_WORK_LIMIT
+  mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN" \
+    || fail "88 work_limits: could not restart the server to restore the clean baseline environment"
+  return 0
+}
+
+# 89 work_limits_raise: a work limit RAISED from the environment is the
+# limit in force. The engine holds the limits process-wide and reads them
+# once, when the extension is loaded, so they are set in the server's
+# environment and the server is restarted to pick them up.
+# The probe is the fingerprint, whose cost is n_bits x dim: 70000 bits
+# over 4096 values is past the default limit (2^28) and inside a raised
+# one (2^30), so the same call is refused by the default and answered by
+# the raised limit. A value the engine refuses leaves the default
+# standing, so the call stays refused.
+gate_89_work_limits_raise() {
+  local r
+  local q="SELECT JSON_LENGTH(fractal_state_fingerprint(CONCAT(REPEAT('0.5,',4095),'0.5'), 70000, 0.0));"
+  # the default limit refuses the call
+  r=$("${MARIADB[@]}" -N -e "$q" 2>&1)
+  if [ "$r" = "NULL" ]; then
+    pass "89 work_limits_raise: the default limit refuses the fingerprint"
+  else
+    fail "89 work_limits_raise: the default limit did not refuse the fingerprint: ${r:0:160}"
+  fi
+  # a raised limit accepts it: the server is restarted with the variable
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824
+  if ! mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"; then
+    fail "89 work_limits_raise: could not restart the server with FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824"
+    unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"
+    return 0
+  fi
+  r=$("${MARIADB[@]}" -N -e "$q" 2>&1)
+  if [ "$r" = "8750" ]; then
+    pass "89 work_limits_raise: a raised fingerprint work limit accepts the call the default refuses"
+  else
+    fail "89 work_limits_raise: a raised fingerprint work limit did not accept the call: ${r:0:160}"
+  fi
+  # a value the engine refuses leaves the default standing
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=notanumber
+  if ! mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"; then
+    fail "89 work_limits_raise: could not restart the server with an invalid FRACTALSQL_FINGERPRINT_WORK_LIMIT"
+    unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN"
+    return 0
+  fi
+  r=$("${MARIADB[@]}" -N -e "$q" 2>&1)
+  if [ "$r" = "NULL" ]; then
+    pass "89 work_limits_raise: a limit the engine refuses leaves the default standing"
+  else
+    fail "89 work_limits_raise: a limit the engine refuses changed the default: ${r:0:160}"
+  fi
+  # restore a clean server environment for the later gates
+  unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+  mdb_restart_inplace_reasoning_plugin "$FRACTALSQL_REASONING_PLUGIN" \
+    || fail "89 work_limits_raise: could not restart the server to restore the clean baseline environment"
+  return 0
+}
+
 gate_86_kit_mutation() {
   local py; py="$(mcp_python)"; [ -n "$py" ] || { skip "86 kit_mutation (no python3 on PATH)"; return; }
   local out
@@ -9837,6 +10066,14 @@ R	t2s_max_attempts	10000000
 R	t2s_max_attempts	10000001
 OK	fractalsql.t2s_max_attempts	5
 U	T2S_MAX_ATTEMPTS	5
+D	auto_execute	off
+D	auto_execute	on
+D	auto_execute	strict
+D	auto_execute	sometimes
+D	t2s_allowed_routines	app.price
+D	t2s_allowed_routines	
+D	fractalsql.t2s_allowed_routines	app.price
+U	T2S_ALLOWED_ROUTINES	app.price
 D	t2s_allowed_statements	select
 D	t2s_allowed_statements	select_insert_update
 D	t2s_allowed_statements	delete
@@ -10084,6 +10321,12 @@ O	select * from bt_customers into outfile '/tmp/y'
 P	SELECT 'into outfile' AS s
 F	SELECT LOAD_FILE('/etc/passwd')
 F	SELECT SLEEP(5)
+F	SELECT fractal_config_set('reasoning_model', 'x', 1)
+F	SELECT fractal_config_reset(1)
+F	SELECT fractal_session_close(1)
+F	SELECT fractal_agent_partial_fail(1, 'on')
+F	SELECT fractal_index_op('{}')
+P	SELECT fractal_config_get('reasoning_model', 1)
 F	SELECT BENCHMARK(1000000, MD5('a'))
 T	DO SLEEP(1)
 T	SET @a = 1
@@ -10304,7 +10547,7 @@ run_major() {
 
   local need_db=0
   for g in "${gates[@]}"; do
-    case "$g" in 02|03|04|05|06|07|08|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|31|32|33|34|35|36|37|38|39|40|42|43|44|45|47|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|65|66|68|71|72|73|74|75|76|78|79|80|81|82|83|84|85|86|87) need_db=1 ;; esac
+    case "$g" in 02|03|04|05|06|07|08|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|31|32|33|34|35|36|37|38|39|40|42|43|44|45|47|48|49|50|51|52|53|54|55|56|57|58|59|60|61|62|65|66|68|71|72|73|74|75|76|78|79|80|81|82|83|84|85|86|87|88|89|90) need_db=1 ;; esac
   done
   if [ "$need_db" -eq 1 ]; then
     mdb_setup "$v"; local rc=$?
@@ -10363,6 +10606,9 @@ run_major() {
         87) gate_87_api_func ;;
         85) gate_85_oom_sweep ;;
         86) gate_86_kit_mutation ;;
+        88) gate_88_work_limits ;;
+        89) gate_89_work_limits_raise ;;
+        90) gate_90_work_limit_record ;;
         36) gate_36_morphology_metrics ;;
         37) gate_37_oom_injection ;;
         38) gate_38_fatal_signal ;;

@@ -75,6 +75,10 @@ static const fsq_cfg_key g_keys[FSQL_CFG_KEY_COUNT] = {
       "select|select_insert_update", false, false, NULL, 0 },
     { "t2s_use_review",              FSQL_CFG_TYPE_BOOL, 0, 0, NULL,
       true,  false, NULL, 0 },
+    { "auto_execute",                FSQL_CFG_TYPE_ENUM, 0, 0,
+      "off|on|strict", false, false, NULL, 0 },
+    { "t2s_allowed_routines",        FSQL_CFG_TYPE_STR,  0, 0, NULL,
+      false, false, NULL, 0 },
     { "enterprise_lib",              FSQL_CFG_TYPE_PATH, 0, 0, NULL,
       false, false, NULL, 0 },
     { "enterprise_ledger_path",      FSQL_CFG_TYPE_PATH, 0, 0, NULL,
@@ -560,6 +564,8 @@ int fractal_config_get_value(unsigned long long session_id, const char *name,
     case FSQL_CFG_T2S_MAX_ATTEMPTS:
     case FSQL_CFG_T2S_ALLOWED_STATEMENTS:
     case FSQL_CFG_T2S_USE_REVIEW:
+    case FSQL_CFG_AUTO_EXECUTE:
+    case FSQL_CFG_T2S_ALLOWED_ROUTINES:
         return fractalsql_textsql_config_value(g_keys[key_id].key, out, outcap);
     case FSQL_CFG_ENTERPRISE_LIB:
     case FSQL_CFG_ENTERPRISE_LEDGER_PATH:

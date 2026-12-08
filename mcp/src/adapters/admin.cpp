@@ -224,7 +224,7 @@ namespace fsqlmcp
             { Str( "key", false, "reasoning_url, reasoning_model, embed_url, embed_model, "
                                  "reasoning_allow_plaintext, think, think_provider, think_native_url, "
                                  "think_num_ctx, t2s_max_attempts, t2s_allowed_statements, "
-                                 "t2s_use_review, ...; omit for the full non-secret surface" ) },
+                                 "t2s_use_review, auto_execute, ...; omit for the full non-secret surface" ) },
             [ &db, &ecfg ]( const Json& a, CallCtx& )
             {
                 Json t2s = db.selectScalarJson( "SELECT fractal_t2s_config()" );
@@ -236,6 +236,13 @@ namespace fsqlmcp
 
                 const bool hasKey = a.contains( "key" ) && !a.at( "key" ).is_null();
                 const std::string key = hasKey ? a.at( "key" ).get<std::string>() : "";
+                // Operator-only keys are refused before any source is consulted.
+                if( hasKey && conffile::isOperatorOnlyKey( key ) )
+                    throw ToolError( ErrorClass::Schema,
+                        "'" + key + "' is operator territory: what generated SQL may call, the enterprise tier "
+                        "and its ledger/signature posture are set directly against the daemon's config by the "
+                        "operator, never from an MCP tool call (the ledger HMAC key is a secret and is likewise "
+                        "never read back or written through this surface)" );
                 if( hasKey && key.rfind( "t2s_", 0 ) == 0 )
                 {
                     const std::string shortKey = key.substr( 4 );
@@ -248,12 +255,6 @@ namespace fsqlmcp
                 // The refusals come BEFORE the file is read: a key that must
                 // never be read back is refused whether or not the daemon's
                 // config file happens to be readable.
-                if( conffile::isOperatorOnlyKey( key ) )
-                    throw ToolError( ErrorClass::Schema,
-                        "'" + key + "' is operator territory: enabling/disabling the enterprise tier or touching "
-                        "its ledger/signature posture is taken directly against the daemon's config by the "
-                        "operator, never from an MCP tool call (the ledger HMAC key is a secret and is likewise "
-                        "never read back or written through this surface)" );
                 if( conffile::isSecretKey( key ) )
                     throw ToolError( ErrorClass::Schema,
                         "'" + key + "' is a secret and is never read back through any MCP tool or resource; "
@@ -281,8 +282,8 @@ namespace fsqlmcp
             "credential realms in one tool (5.2): the file write is local filesystem (the "
             "config's authoritative home), the reload rides the FSQ protocol authenticated by "
             "the daemon's own HMAC key -- nothing to do with MariaDB user auth. Editable keys "
-            "are the reasoning provider set and the text-to-sql knobs; the enterprise keys are "
-            "refused as operator territory; socket_path/hmac_key_file are startup-only and the "
+            "are the reasoning provider set and the text-to-sql knobs; t2s_allowed_routines and "
+            "the enterprise keys are refused as operator territory; socket_path/hmac_key_file are startup-only and the "
             "daemon would refuse them at reload anyway. Secret keys are write-only. "
             "destructiveHint: it re-points what LLM traffic hits (10.4) -- every call is logged "
             "with the key's old AND new value. When the daemon refuses the reload (its "
@@ -291,7 +292,7 @@ namespace fsqlmcp
             { Str( "key", true, "one of the editable keys (reasoning_plugin, reasoning_url, reasoning_token, "
                                  "reasoning_model, reasoning_allow_plaintext, embed_url, embed_model, think, "
                                  "think_provider, think_native_url, think_num_ctx, t2s_max_attempts, "
-                                 "t2s_allowed_statements, t2s_use_review)" ),
+                                 "t2s_allowed_statements, t2s_use_review, auto_execute)" ),
               Str( "value", true, "the new value (as a string, as the conf file stores it)" ) },
             [ &db, &ecfg, reloadAndReport ]( const Json& a, CallCtx& ctx )
             {
@@ -299,8 +300,8 @@ namespace fsqlmcp
                 std::string value = a.at( "value" ).get<std::string>();
                 if( conffile::isOperatorOnlyKey( key ) )
                     throw ToolError( ErrorClass::Schema,
-                        "'" + key + "' is operator territory: enabling/disabling the enterprise tier or touching "
-                        "its ledger/signature posture is taken directly against the daemon's config by the "
+                        "'" + key + "' is operator territory: what generated SQL may call, the enterprise tier "
+                        "and its ledger/signature posture are set directly against the daemon's config by the "
                         "operator, never from an MCP tool call (the ledger HMAC key is likewise never read "
                         "back or written through this surface)" );
                 if( !conffile::isEditableKey( key ) )
@@ -308,7 +309,7 @@ namespace fsqlmcp
                         "'" + key + "' is not one of this surface's editable keys (reasoning_plugin, reasoning_url, "
                         "reasoning_token, reasoning_model, reasoning_allow_plaintext, embed_url, embed_model, think, "
                         "think_provider, think_native_url, think_num_ctx, t2s_max_attempts, t2s_allowed_statements, "
-                        "t2s_use_review); socket_path/hmac_key_file are startup-only by design, and the daemon "
+                        "t2s_use_review, auto_execute); socket_path/hmac_key_file are startup-only by design, and the daemon "
                         "would refuse them at reload anyway" );
                 // The config-writes switch: a key this deployment's setting
                 // does not allow is refused BEFORE the file is written, so a
@@ -327,6 +328,9 @@ namespace fsqlmcp
                 if( key == "t2s_allowed_statements" && value != "select" && value != "select_insert_update" )
                     throw ToolError( ErrorClass::Schema,
                         "t2s_allowed_statements must be 'select' or 'select_insert_update' (the daemon rejects other values)" );
+                if( key == "auto_execute" && value != "off" && value != "on" && value != "strict" )
+                    throw ToolError( ErrorClass::Schema,
+                        "auto_execute must be 'off', 'on' or 'strict' (the daemon rejects other values)" );
                 if( key == "t2s_use_review" )
                     value = ( value != "0" && value != "false" && value != "no" ) ? "1" : "0";
                 if( key == "think_num_ctx" )
@@ -562,8 +566,8 @@ namespace fsqlmcp
                 const std::string key = a.at( "key" ).get<std::string>();
                 if( conffile::isOperatorOnlyKey( key ) )
                     throw ToolError( ErrorClass::Schema,
-                        "'" + key + "' is operator territory: enabling/disabling the enterprise tier or touching "
-                        "its ledger/signature posture is taken directly against the daemon's config by the "
+                        "'" + key + "' is operator territory: what generated SQL may call, the enterprise tier "
+                        "and its ledger/signature posture are set directly against the daemon's config by the "
                         "operator, never from an MCP tool call (the ledger HMAC key is likewise never read "
                         "back or written through this surface)" );
                 // The TEXT read: a configuration value is a string in the

@@ -28,6 +28,7 @@
 #include "fractalsql_config.h"     /* src/: the shared path rules */
 #include "fractalsql_interrupt.h"  /* src/: the cancel seams the UDF bodies poll */
 #include "fractalsql_provider.h"   /* src/: the conf -> provider-consumer push */
+#include "fractalsql_work_limits.h" /* src/: the Windows load-time hook for the work limits */
 
 /* Platform layer: AF_UNIX + pthreads on POSIX, a named pipe + Win32
  * threads on Windows. Everything below this block is shared. */
@@ -88,7 +89,7 @@ typedef volatile int fsq_atomic_int;
 #  define FSQ_ATOMIC_SET(p,v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
 #endif
 
-#define FSQL_DAEMON_VERSION     "2.0.14"
+#define FSQL_DAEMON_VERSION     "2.0.15"
 #define FSQ_CONFIG_ENV          "FRACTALSQL_CONFIG"
 #define FSQ_MAX_ALLOWED_UIDS    16
 #define FSQ_PEER_MAX            160
@@ -132,6 +133,8 @@ struct fsq_config {
     long  t2s_max_attempts;
     char  t2s_allowed_statements[32];
     bool  t2s_use_review;
+    char  auto_execute[16];
+    char  t2s_allowed_routines[4096];
     char  enterprise_lib[512];
     char  enterprise_ledger_path[1024];
     char  enterprise_ledger_key[1024];
@@ -291,9 +294,26 @@ static int cfg_bool_true(const char *v) {
     return 1;
 }
 
+/* "db.function" entries separated by commas, with optional spaces around each. A name part holds letters,
+ * digits, "_", "$" and non-ASCII characters: no wildcard, and nothing that needs quoting. */
+static int routine_list_ok(const char *v) {
+    for (;;) {
+        for (int part = 0; part < 2; part++) {
+            size_t n = 0;
+            while (*v == ' ' || *v == '\t') { if (n) return 0; v++; }
+            while (isalnum((unsigned char) *v) || *v == '_' || *v == '$' || (unsigned char) *v >= 0x80) { v++; n++; }
+            if (n == 0) return 0;
+            if (part == 0 && *v++ != '.') return 0;
+        }
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v == '\0') return 1;
+        if (*v++ != ',') return 0;
+    }
+}
+
 static int load_config(const char *path, struct fsq_config *cfg) {
     FILE *f = fopen(path, "r");
-    char line[1024];
+    char line[8192];
     if (!f) return -1;
     memset(cfg, 0, sizeof(*cfg));
     cfg->max_connections = FSQ_DEFAULT_MAX_CONNECTIONS;
@@ -301,6 +321,12 @@ static int load_config(const char *path, struct fsq_config *cfg) {
     while (fgets(line, sizeof(line), f)) {
         char *eq = strchr(line, '=');
         char *k, *v;
+        /* A line that does not fit is refused: reading it in pieces would apply a clipped value. */
+        if (strlen(line) == sizeof(line) - 1 && line[sizeof(line) - 2] != '\n' && !feof(f)) {
+            fsq_log("ERROR", "config: a line is longer than %zu bytes", sizeof(line) - 2);
+            fclose(f);
+            return -1;
+        }
         if (!eq || line[0] == '#') continue;
         *eq = '\0';
         k = line;
@@ -401,6 +427,12 @@ static int load_config(const char *path, struct fsq_config *cfg) {
         } else if (strcmp(k, "t2s_allowed_statements") == 0) {
             CFG_SET_STR(t2s_allowed_statements);
             cfg->prov_present |= FSQL_PROV_T2S_ALLOWED;
+        } else if (strcmp(k, "auto_execute") == 0) {
+            CFG_SET_STR(auto_execute);
+            cfg->prov_present |= FSQL_PROV_AUTO_EXECUTE;
+        } else if (strcmp(k, "t2s_allowed_routines") == 0) {
+            CFG_SET_STR(t2s_allowed_routines);
+            cfg->prov_present |= FSQL_PROV_T2S_ROUTINES;
         } else if (strcmp(k, "t2s_use_review") == 0) {
             CFG_SET_BOOL(t2s_use_review);
             cfg->prov_present |= FSQL_PROV_T2S_USE_REVIEW;
@@ -563,6 +595,8 @@ static int validate_provider_cfg(const struct fsq_config *cfg) {
         { FSQL_PROV_THINK_PROVIDER,   cfg->think_provider,   "think_provider" },
         { FSQL_PROV_NATIVE_URL,       cfg->think_native_url, "think_native_url" },
         { FSQL_PROV_T2S_ALLOWED,      cfg->t2s_allowed_statements, "t2s_allowed_statements" },
+        { FSQL_PROV_AUTO_EXECUTE,     cfg->auto_execute,           "auto_execute" },
+        { FSQL_PROV_T2S_ROUTINES,     cfg->t2s_allowed_routines,   "t2s_allowed_routines" },
         { FSQL_PROV_ENT_LIB,          cfg->enterprise_lib,          "enterprise_lib" },
         { FSQL_PROV_ENT_LEDGER_PATH,  cfg->enterprise_ledger_path,  "enterprise_ledger_path" },
         { FSQL_PROV_ENT_LEDGER_KEY,   cfg->enterprise_ledger_key,   "enterprise_ledger_key" },
@@ -628,6 +662,16 @@ static int validate_provider_cfg(const struct fsq_config *cfg) {
         fsq_log("ERROR", "provider key t2s_allowed_statements: must be \"select\" or \"select_insert_update\"");
         return -1;
     }
+    if ((p & FSQL_PROV_AUTO_EXECUTE) &&
+        strcmp(cfg->auto_execute, "off") != 0 && strcmp(cfg->auto_execute, "on") != 0 &&
+        strcmp(cfg->auto_execute, "strict") != 0) {
+        fsq_log("ERROR", "provider key auto_execute: must be \"off\", \"on\" or \"strict\"");
+        return -1;
+    }
+    if ((p & FSQL_PROV_T2S_ROUTINES) && !routine_list_ok(cfg->t2s_allowed_routines)) {
+        fsq_log("ERROR", "provider key t2s_allowed_routines: must be a comma-separated list of database.function names");
+        return -1;
+    }
     return 0;
 }
 
@@ -656,6 +700,8 @@ static int daemon_check_provider(const struct fsq_config *cfg) {
     pc.t2s_max_attempts = cfg->t2s_max_attempts;
     pc.t2s_allowed_statements = cfg->t2s_allowed_statements;
     pc.t2s_use_review = cfg->t2s_use_review;
+    pc.auto_execute = cfg->auto_execute;
+    pc.t2s_allowed_routines = cfg->t2s_allowed_routines;
     pc.enterprise_lib = cfg->enterprise_lib;
     pc.enterprise_ledger_path = cfg->enterprise_ledger_path;
     pc.enterprise_ledger_key = cfg->enterprise_ledger_key;
@@ -690,6 +736,8 @@ static int daemon_apply_provider(const struct fsq_config *cfg) {
         { FSQL_PROV_T2S_MAX_ATTEMPTS,    "t2s_max_attempts" },
         { FSQL_PROV_T2S_ALLOWED,         "t2s_allowed_statements" },
         { FSQL_PROV_T2S_USE_REVIEW,      "t2s_use_review" },
+        { FSQL_PROV_AUTO_EXECUTE,        "auto_execute" },
+        { FSQL_PROV_T2S_ROUTINES,        "t2s_allowed_routines" },
         { FSQL_PROV_ENT_LIB,             "enterprise_lib" },
         { FSQL_PROV_ENT_LEDGER_PATH,     "enterprise_ledger_path" },
         { FSQL_PROV_ENT_LEDGER_KEY,      "enterprise_ledger_key" },
@@ -720,6 +768,8 @@ static int daemon_apply_provider(const struct fsq_config *cfg) {
     pc.t2s_max_attempts = cfg->t2s_max_attempts;
     pc.t2s_allowed_statements = cfg->t2s_allowed_statements;
     pc.t2s_use_review = cfg->t2s_use_review;
+    pc.auto_execute = cfg->auto_execute;
+    pc.t2s_allowed_routines = cfg->t2s_allowed_routines;
     pc.enterprise_lib = cfg->enterprise_lib;
     pc.enterprise_ledger_path = cfg->enterprise_ledger_path;
     pc.enterprise_ledger_key = cfg->enterprise_ledger_key;
@@ -2505,6 +2555,14 @@ int main(int argc, char **argv) {
     const char *config_path = getenv(FSQ_CONFIG_ENV);
     struct fsq_config cfg;
     int service_mode = 0;
+
+#ifdef _WIN32
+    /* The work limits the host sets in the process environment. On the other
+       platforms an ELF constructor applies them when the library is loaded;
+       the Windows daemon is an EXE and has no such constructor, so it happens
+       here instead -- before any work starts. */
+    fsql_apply_work_limits();
+#endif
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) config_path = argv[++i];

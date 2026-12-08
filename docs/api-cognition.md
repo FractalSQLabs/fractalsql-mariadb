@@ -26,6 +26,7 @@ Every reasoning/embedding/text-to-sql knob here is set for `fractalsqld` (the da
 | `t2s_max_attempts` | `FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS` | GENERATE retry budget for `fractal_text_to_sql` (1–10, default 2). |
 | `t2s_allowed_statements` | `FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS` | `"select"` (default) or `"select_insert_update"`. |
 | `t2s_use_review` | `FRACTALSQL_TEXT_TO_SQL_USE_REVIEW` | Non-empty value except `0` to add a REVIEW pass (default off). |
+| `t2s_allowed_routines` | none | The stored functions generated SQL may call, as `database.function` entries separated by commas (default: none). See [`text-to-sql-setup.md`](text-to-sql-setup.md#stored-functions-in-generated-sql). |
 
 Conf-file edits are validated loudly, by name: an out-of-range, unparseable, or empty value refuses startup and reload with the key and the expected range in the daemon log (e.g. `t2s_max_attempts` outside `[1,10]`, `t2s_allowed_statements` not exactly one of the two spellings above, `think_num_ctx` below 1); an unknown conf key is WARN-logged and ignored, so a typo never silently orphans its value. The environment fallback keeps its legacy silent-clamping behavior, read at startup. Two related settings are outside this table: the enterprise-tier keys (`enterprise_lib` and friends, see [`docs/enterprise.md`](enterprise.md) -- `enterprise_lib` specifically cannot be swapped while its library is loaded, restart instead) and the reasoning plugin's own lower-level knobs, which deliberately stay environment-only (`FSQL_REASONING_HTTP_RESPONSE_MODE` and the rest, see [`docs/reasoning-setup.md`](reasoning-setup.md)).
 
@@ -103,7 +104,7 @@ SELECT @ctx;
 ## `fractal_text_to_sql`
 **Safe SQL Generation**
 
-Turns a natural-language question into a single, validated SQL statement. Same limitation as `fractal_schema_context` above (a C UDF cannot run SQL against the calling session): a **stored procedure**, orchestrating the GENERATE -> ALLOWLIST -> EXPLAIN-equivalent (+ optional REVIEW) pipeline internally by calling `fractal_t2s_generate`/`fractal_t2s_check_allowlist`/`fractal_t2s_review` (see [`text-to-sql-setup.md`](text-to-sql-setup.md) for those and the full pipeline walkthrough).
+Turns a natural-language question into a single, validated SQL statement. Same limitation as `fractal_schema_context` above (a C UDF cannot run SQL against the calling session): a **stored procedure**, orchestrating the GENERATE -> ALLOWLIST -> STORED FUNCTIONS -> EXPLAIN-equivalent (+ optional REVIEW) pipeline internally by calling `fractal_t2s_generate`/`fractal_t2s_check_allowlist`/`fractal_t2s_check_routines`/`fractal_t2s_review` (see [`text-to-sql-setup.md`](text-to-sql-setup.md) for those and the full pipeline walkthrough).
 
 ### Signature
 ```sql
@@ -116,7 +117,7 @@ CALL fractal_text_to_sql(
 SELECT out_sql, out_error;
 ```
 
-Exactly one of `out_sql`/`out_error` is set on return (both NULL is not a possible outcome). A hard failure like a missing reasoning plugin raises a real SQL error instead of setting `out_error`. Never auto-executed. Retries up to `t2s_max_attempts` in `fractalsqld.conf` (`FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS` in the environment) times, feeding each rejection back into the next GENERATE attempt as feedback.
+Exactly one of `out_sql`/`out_error` is set on return (both NULL is not a possible outcome). A hard failure like a missing reasoning plugin raises a real SQL error instead of setting `out_error`. Never auto-executed. A statement that calls a stored function, directly or through a view, is rejected unless the function is listed in `t2s_allowed_routines`. Retries up to `t2s_max_attempts` in `fractalsqld.conf` (`FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS` in the environment) times, feeding each rejection back into the next GENERATE attempt as feedback.
 
 The EXPLAIN-equivalent check is `PREPARE`-only (immediately `DEALLOCATE`d on success, never `EXECUTE`d). `PREPARE` already performs the same parse and catalog-resolution a plain `EXPLAIN` relies on (unknown table/column, basic type mismatches all surface as a `PREPARE`-time error), while sidestepping a dynamic `EXPLAIN`'s own result set leaking out of this procedure's `CALL` as a spurious extra result set. This is a best-effort quality gate, not a complete semantic validator; real security still rests on the execution role's own grants, not on this check.
 

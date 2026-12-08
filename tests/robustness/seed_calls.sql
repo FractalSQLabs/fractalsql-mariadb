@@ -65,6 +65,7 @@ SELECT fractal_t2s_generate(CONNECTION_ID(), 'write a SQL query that selects all
 SELECT fractal_t2s_config();
 SELECT fractal_t2s_generate(CONNECTION_ID(), 'Write a single MariaDB SELECT statement that answers this question: for each service, show the count of alerts broken down by severity level, but only include services that have logged at least one critical-severity alert. Return only the SQL, wrapped in a ```sql fenced code block.', 'Schema: demo_alerts(id INT AUTO_INCREMENT PK, service VARCHAR, message TEXT, severity VARCHAR CHECK IN (''info'',''warning'',''critical''), created_at TIMESTAMP). No foreign keys, this is the only table.', NULL);
 SELECT fractal_t2s_check_allowlist();
+SELECT fractal_t2s_references();
 SELECT fractal_sfs_converge('[[1,0],[0,1],[0.6,0.8]]', '[0.6,0.8]', 3, '{\"iterations\":50,\"population_size\":30}');
 SELECT fractal_vector_add('[1,2,3]');
 SELECT fractal_search_explore('$corpus', '[1,0,0]', '{\"population_size\":24,\"iterations\":12}');

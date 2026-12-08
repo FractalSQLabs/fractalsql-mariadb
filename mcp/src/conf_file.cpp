@@ -31,7 +31,7 @@ namespace fsqlmcp::conffile
 
     static const std::set<std::string> kOperatorOnlyKeys{
         "enterprise_lib", "enterprise_ledger_path", "enterprise_ledger_key",
-        "enterprise_require_signature",
+        "enterprise_require_signature", "t2s_allowed_routines",
     };
 
     // Exactly the live-reloadable provider/text-to-sql tier set from
@@ -40,7 +40,7 @@ namespace fsqlmcp::conffile
         "reasoning_plugin", "reasoning_url", "reasoning_token", "reasoning_model",
         "reasoning_allow_plaintext", "embed_url", "embed_model",
         "think", "think_provider", "think_native_url", "think_num_ctx",
-        "t2s_max_attempts", "t2s_allowed_statements", "t2s_use_review",
+        "t2s_max_attempts", "t2s_allowed_statements", "t2s_use_review", "auto_execute",
     };
 
     bool isSecretKey( const std::string& key )        { return kSecretKeys.count( key ) != 0; }

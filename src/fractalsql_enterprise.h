@@ -54,6 +54,13 @@ bool fractal_plugin_verify(const char *path, char *err, size_t errsz);
  * SQL UDF surfaces a real error on failure. */
 int fractal_ledger_write_kind2(const char *json, size_t len);
 
+/* Records the work limits in force in the audit chain (kind=2), once per
+ * process: one entry per limit whose value differs from its default. The
+ * record is written with the first entry the chain takes, so a change of a
+ * bound is attributable from the chain alone. Implemented in fractalsql.c,
+ * which holds the limits; called from the audit UDF's path. */
+void fsql_record_work_limits_once(void);
+
 /* Plain SHA-256 (fractalsql_hmac.h's fsql_sha256), exposed so other
  * translation units (fractalsql.c's portfolio_audit_log_best_effort)
  * can hash an inputs blob without each pulling in the whole vendored

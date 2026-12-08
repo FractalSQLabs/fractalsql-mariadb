@@ -78,6 +78,8 @@ DROP FUNCTION IF EXISTS fractal_config_keys;
 DROP FUNCTION IF EXISTS fractal_t2s_generate;
 DROP FUNCTION IF EXISTS fractal_t2s_review;
 DROP FUNCTION IF EXISTS fractal_t2s_check_allowlist;
+DROP FUNCTION IF EXISTS fractal_t2s_references;
+DROP PROCEDURE IF EXISTS fractal_t2s_check_routines;
 DROP PROCEDURE IF EXISTS fractal_schema_context;
 DROP PROCEDURE IF EXISTS fractal_text_to_sql;
 DROP FUNCTION IF EXISTS _fractalsql_quote_ident;
@@ -167,7 +169,7 @@ CREATE FUNCTION fractal_index_op   RETURNS STRING SONAME 'fractalsql.so';
 -- fractal_edition() -> 'Community'
 CREATE FUNCTION fractal_edition RETURNS STRING SONAME 'fractalsql.so';
 
--- fractal_version() -> '2.0.14'
+-- fractal_version() -> '2.0.15'
 CREATE FUNCTION fractal_version RETURNS STRING SONAME 'fractalsql.so';
 
 -- ---------------------------------------------------------------------
@@ -736,7 +738,7 @@ CREATE FUNCTION fractal_t2s_config RETURNS STRING SONAME 'fractalsql.so';
 --       -- the operator's own credentials.
 --   reasoning_allow_plaintext, enterprise_require_signature
 --       -- posture flags the operator set deliberately.
---   think_provider, t2s_allowed_statements
+--   think_provider, t2s_allowed_statements, auto_execute
 --       -- routing / capability widening.
 -- ---------------------------------------------------------------------
 
@@ -767,6 +769,181 @@ CREATE FUNCTION fractal_t2s_review RETURNS STRING SONAME 'fractalsql.so';
 --   hide it: callers building their own text-to-sql flow around the
 --   raw fractal_t2s_generate output can reuse this gate standalone.
 CREATE FUNCTION fractal_t2s_check_allowlist RETURNS STRING SONAME 'fractalsql.so';
+
+-- fractal_t2s_references(sql) -> JSON (internal, read by
+-- fractal_t2s_check_routines): the names in a statement that could be a
+-- function call or a view. Lexical only, no database access.
+CREATE FUNCTION fractal_t2s_references RETURNS STRING SONAME 'fractalsql.so';
+
+DELIMITER $$
+
+-- fractal_t2s_check_routines(sql, session_id, OUT error)
+--   error is NULL when every stored function the statement calls, directly
+--   or through views, is listed in the operator's t2s_allowed_routines
+--   (empty by default: none). Built-in and loadable (add-on) functions are
+--   not subject to the list. A view whose definition the account cannot
+--   read, and any packaged function, is refused. Runs with the caller's own
+--   privileges.
+CREATE PROCEDURE fractal_t2s_check_routines(
+    IN  p_sql        LONGTEXT,
+    IN  p_session_id BIGINT UNSIGNED,
+    OUT p_error      TEXT
+)
+READS SQL DATA
+SQL SECURITY INVOKER
+proc: BEGIN
+    DECLARE v_allowed TEXT CHARACTER SET utf8mb4;
+    DECLARE v_entries INT DEFAULT 0;
+    DECLARE v_text    LONGTEXT CHARACTER SET utf8mb4;
+    DECLARE v_refs    LONGTEXT CHARACTER SET utf8mb4;
+    DECLARE v_ref     TEXT CHARACTER SET utf8mb4;
+    DECLARE v_default VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_via     VARCHAR(600) CHARACTER SET utf8mb4 DEFAULT NULL;
+    DECLARE v_views   LONGTEXT CHARACTER SET utf8mb4 DEFAULT '[]';
+    DECLARE v_seen    LONGTEXT CHARACTER SET utf8mb4 DEFAULT '';
+    DECLARE v_next    INT DEFAULT 0;
+    DECLARE v_i       INT;
+    DECLARE v_j       INT;
+    DECLARE v_n       INT;
+    DECLARE v_called  BOOLEAN;
+    DECLARE v_quoted  BOOLEAN;
+    DECLARE v_parts   INT;
+    DECLARE v_a       VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_b       VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_fdb     VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_fn      VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_vs      VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_vn      VARCHAR(256) CHARACTER SET utf8mb4;
+    DECLARE v_entry   VARCHAR(600) CHARACTER SET utf8mb4;
+    DECLARE v_listed  BOOLEAN;
+    DECLARE v_count   INT;
+    DECLARE v_msg     TEXT;
+    -- anything that cannot be checked is refused
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        GET DIAGNOSTICS CONDITION 1 v_msg = MESSAGE_TEXT;
+        SET p_error = CONCAT('the stored functions the statement calls could not be checked: ', v_msg);
+    END;
+
+    SET p_error = NULL;
+    SET v_allowed = IFNULL(CONVERT(fractal_config_get('t2s_allowed_routines', p_session_id) USING utf8mb4), '');
+    IF v_allowed <> '' THEN
+        SET v_entries = 1 + CHAR_LENGTH(v_allowed) - CHAR_LENGTH(REPLACE(v_allowed, ',', ''));
+    END IF;
+    SET v_text = p_sql;
+    SET v_default = DATABASE();
+
+    check_loop: LOOP
+        SET v_refs = CONVERT(fractal_t2s_references(v_text) USING utf8mb4);
+        IF v_refs IS NULL THEN
+            SET p_error = 'the statement has too many names, or a name too long, to check its function calls';
+            LEAVE proc;
+        END IF;
+        SET v_n = JSON_LENGTH(v_refs);
+        SET v_i = 0;
+        WHILE v_i < v_n DO
+            SET v_ref    = JSON_EXTRACT(v_refs, CONCAT('$[', v_i, ']'));
+            SET v_called = JSON_VALUE(v_ref, '$[0]') = '1';
+            SET v_quoted = JSON_VALUE(v_ref, '$[1]') = '1';
+            SET v_parts  = JSON_LENGTH(v_ref) - 2;
+            SET v_a      = JSON_VALUE(v_ref, '$[2]');
+            SET v_b      = IF(v_parts >= 2, JSON_VALUE(v_ref, '$[3]'), NULL);
+            SET v_i      = v_i + 1;
+
+            SET v_fdb = NULL;
+            SET v_fn  = NULL;
+            IF v_called AND v_via IS NOT NULL THEN
+                -- The server writes a view's stored function calls with back-ticks, and no others. The
+                -- catalog is not consulted: a view can call a function this account cannot see.
+                IF v_quoted THEN
+                    IF v_parts >= 3 THEN
+                        SET p_error = CONCAT('statement calls a packaged function through the view ', v_via,
+                                             ', which generated SQL may not do');
+                        LEAVE proc;
+                    END IF;
+                    SET v_fdb = IF(v_parts = 2, v_a, v_default);
+                    SET v_fn  = IF(v_parts = 2, v_b, v_a);
+                END IF;
+            ELSEIF v_called AND v_parts >= 3 THEN
+                SET p_error = 'statement calls a packaged function, which generated SQL may not do';
+                LEAVE proc;
+            ELSEIF v_called AND v_parts = 2 THEN
+                IF LOWER(v_a) NOT IN ('mariadb_schema', 'oracle_schema', 'maxdb_schema') THEN
+                    SELECT COUNT(*) INTO v_count FROM information_schema.ROUTINES
+                     WHERE ROUTINE_SCHEMA = v_default AND ROUTINE_NAME = v_a AND ROUTINE_TYPE = 'PACKAGE';
+                    IF v_count > 0 THEN
+                        SET p_error = 'statement calls a packaged function, which generated SQL may not do';
+                        LEAVE proc;
+                    END IF;
+                    SET v_fdb = v_a;
+                    SET v_fn  = v_b;
+                END IF;
+            ELSEIF v_called THEN
+                SELECT COUNT(*) INTO v_count FROM information_schema.ROUTINES
+                 WHERE ROUTINE_SCHEMA = v_default AND ROUTINE_NAME = v_a AND ROUTINE_TYPE = 'FUNCTION';
+                IF v_count > 0 THEN
+                    SET v_fdb = v_default;
+                    SET v_fn  = v_a;
+                END IF;
+            END IF;
+
+            IF v_fn IS NOT NULL THEN
+                SET v_listed = FALSE;
+                SET v_j = 1;
+                WHILE v_j <= v_entries AND NOT v_listed DO
+                    SET v_entry = TRIM(REPLACE(SUBSTRING_INDEX(SUBSTRING_INDEX(v_allowed, ',', v_j), ',', -1), '\t', ' '));
+                    -- the database name matches exactly; function names are not case-sensitive in MariaDB
+                    IF BINARY SUBSTRING_INDEX(v_entry, '.', 1) = BINARY v_fdb
+                       AND LOWER(SUBSTRING_INDEX(v_entry, '.', -1)) = LOWER(v_fn) THEN
+                        SET v_listed = TRUE;
+                    END IF;
+                    SET v_j = v_j + 1;
+                END WHILE;
+                IF NOT v_listed THEN
+                    SET p_error = CONCAT('statement calls the stored function ', v_fdb, '.', v_fn,
+                                         IF(v_via IS NULL, '', CONCAT(' through the view ', v_via)),
+                                         ', which is not listed in t2s_allowed_routines');
+                    LEAVE proc;
+                END IF;
+            END IF;
+
+            -- queue the name for checking if it is a view
+            SET v_vs = IF(v_parts >= 2, v_a, v_default);
+            SET v_vn = IF(v_parts >= 2, v_b, v_a);
+            IF LOCATE(BINARY CONCAT('/', JSON_ARRAY(v_vs, v_vn), '/'), BINARY v_seen) = 0 THEN
+                SELECT COUNT(*) INTO v_count FROM information_schema.VIEWS
+                 WHERE TABLE_SCHEMA = v_vs AND TABLE_NAME = v_vn;
+                SET v_seen = CONCAT(v_seen, '/', JSON_ARRAY(v_vs, v_vn), '/');
+                IF v_count > 0 THEN
+                    SET v_views = JSON_ARRAY_APPEND(v_views, '$', JSON_ARRAY(v_vs, v_vn));
+                END IF;
+            END IF;
+        END WHILE;
+
+        IF v_next >= JSON_LENGTH(v_views) THEN
+            LEAVE check_loop;
+        END IF;
+        IF v_next >= 100 THEN
+            SET p_error = 'the statement reaches more than 100 views, too many to check their function calls';
+            LEAVE proc;
+        END IF;
+        SET v_vs = JSON_VALUE(v_views, CONCAT('$[', v_next, '][0]'));
+        SET v_vn = JSON_VALUE(v_views, CONCAT('$[', v_next, '][1]'));
+        SET v_next = v_next + 1;
+        SET v_text = NULL;
+        SELECT MAX(VIEW_DEFINITION) INTO v_text FROM information_schema.VIEWS
+         WHERE TABLE_SCHEMA = v_vs AND TABLE_NAME = v_vn;
+        IF v_text IS NULL OR v_text = '' THEN
+            SET p_error = CONCAT('the definition of the view ', v_vs, '.', v_vn,
+                                 ' cannot be read (the account needs SHOW VIEW on it), so the functions it calls cannot be checked');
+            LEAVE proc;
+        END IF;
+        SET v_default = v_vs;
+        SET v_via = CONCAT(v_vs, '.', v_vn);
+    END LOOP;
+END$$
+
+DELIMITER ;
 
 DELIMITER $$
 
@@ -1087,6 +1264,19 @@ BEGIN
             ITERATE attempt_loop;
         END IF;
 
+        -- ---- STORED FUNCTIONS: only those the operator listed ----
+        CALL fractal_t2s_check_routines(v_candidate, v_session_id, v_check_err);
+        IF v_check_err IS NOT NULL THEN
+            SET v_feedback = v_check_err;
+            IF v_attempt >= v_max_attempts THEN
+                SET out_error = CONCAT('fractal_text_to_sql: exhausted ', v_max_attempts,
+                                        ' attempt(s), last rejection: ', v_feedback);
+                SET v_done = TRUE;
+            END IF;
+            SET v_attempt = v_attempt + 1;
+            ITERATE attempt_loop;
+        END IF;
+
         -- ---- REVIEW (optional, default off) ----
         IF v_use_review THEN
             SET v_check_err = fractal_t2s_review(v_session_id, p_question, v_candidate);
@@ -1208,6 +1398,8 @@ BEGIN
     DECLARE v_kw           VARCHAR(16);
     DECLARE v_row_count    INT DEFAULT 0;
     DECLARE v_exec_ok      BOOLEAN DEFAULT TRUE;
+    DECLARE v_own_txn      BOOLEAN DEFAULT FALSE;
+    DECLARE v_auto_mode    VARCHAR(8);
 
     SET p_generated_sql = NULL;
     SET p_status        = NULL;
@@ -1217,6 +1409,13 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fractal_sql_agent: question must not be empty';
     END IF;
     IF v_max_retries < 1 THEN SET v_max_retries = 1; END IF;
+
+    -- auto_execute = off refuses a request to run before the model is called.
+    SET v_auto_mode = fractal_config_get('auto_execute', v_session_id);
+    IF IFNULL(p_auto_execute, FALSE) AND v_auto_mode = 'off' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT =
+            'fractal_sql_agent: execution is disabled (auto_execute is off); call with p_auto_execute FALSE';
+    END IF;
 
     SET v_system_tag = CONCAT('mariadb',
         REPLACE(SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '-', 1), '.', 2), '.', ''));
@@ -1262,7 +1461,7 @@ BEGIN
         END IF;
         SET p_generated_sql = v_candidate;
 
-        SET v_check_err = fractal_t2s_check_allowlist(v_candidate);
+        SET v_check_err = fractal_t2s_check_allowlist(v_candidate, IFNULL(p_auto_execute, FALSE));
         IF v_check_err IS NOT NULL THEN
             -- Same reasoning as in fractal_text_to_sql: an
             -- unclassifiable ("OTHER") candidate is a prose reply, and
@@ -1273,6 +1472,14 @@ BEGIN
             ELSE
                 SET v_feedback = v_check_err;
             END IF;
+            SET v_attempt = v_attempt + 1;
+            ITERATE attempt_loop;
+        END IF;
+
+        -- only the stored functions the operator listed
+        CALL fractal_t2s_check_routines(v_candidate, v_session_id, v_check_err);
+        IF v_check_err IS NOT NULL THEN
+            SET v_feedback = v_check_err;
             SET v_attempt = v_attempt + 1;
             ITERATE attempt_loop;
         END IF;
@@ -1346,14 +1553,18 @@ BEGIN
                 END IF;
                 SET v_row_count = @_fractalsql_sa_rowcount;
             ELSE
-                -- Subtransaction-equivalent safety net (MariaDB/InnoDB has
-                -- no implicit subtransaction wrapper around PREPARE/EXECUTE,
-                -- but does support SAVEPOINT/ROLLBACK TO SAVEPOINT here). SAVEPOINT
-                -- implicitly starts a transaction if none is active yet, so
-                -- this is safe under autocommit. Scoped to the mutating
-                -- (INSERT/UPDATE/...) branch only: the SELECT branch above
-                -- never writes, so it has nothing to roll back.
-                SAVEPOINT fractal_sql_agent_sp;
+                -- A failed write rolls back cleanly. Under autocommit with no
+                -- transaction open, a SAVEPOINT is discarded as soon as it is set,
+                -- so the procedure opens (and ends) its own transaction there.
+                -- Inside the caller's transaction it uses a SAVEPOINT and leaves
+                -- the transaction to the caller. Writes only: the SELECT branch
+                -- above has nothing to roll back.
+                SET v_own_txn = (@@in_transaction = 0 AND @@autocommit = 1);
+                IF v_own_txn THEN
+                    START TRANSACTION;
+                ELSE
+                    SAVEPOINT fractal_sql_agent_sp;
+                END IF;
                 SET @_fractalsql_sa_exec_sql = v_candidate;
                 PREPARE _fractalsql_sa_exec_stmt FROM @_fractalsql_sa_exec_sql;
                 IF v_exec_ok THEN
@@ -1371,7 +1582,14 @@ BEGIN
                     SET v_row_count = ROW_COUNT();
                     DEALLOCATE PREPARE _fractalsql_sa_exec_stmt;
                 END IF;
-                IF v_exec_ok THEN
+                IF v_own_txn THEN
+                    IF v_exec_ok THEN
+                        COMMIT;
+                    END IF;
+                    IF NOT v_exec_ok THEN      -- also when the COMMIT itself failed
+                        ROLLBACK;
+                    END IF;
+                ELSEIF v_exec_ok THEN
                     RELEASE SAVEPOINT fractal_sql_agent_sp;
                 ELSE
                     ROLLBACK TO SAVEPOINT fractal_sql_agent_sp;

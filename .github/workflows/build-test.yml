@@ -184,40 +184,41 @@ jobs:
       matrix:
         include:
           - mdb: "10.6"
-            formula: "mariadb@10.6"
           - mdb: "10.11"
-            formula: "mariadb@10.11"
           - mdb: "11.4"
-            formula: "mariadb@11.4"
           - mdb: "12.3"
-            # Pinned to the versioned formula. The unversioned `mariadb`
-            # formula tracks the newest major (13.0 now), so it cannot
-            # stand in for 12.3.
-            formula: "mariadb@12.3"
           # One Intel cell (macos-15-intel, GitHub's last Intel image, available until August 2027): release.yml builds
           # the shim, the daemon and the MCP server natively there.
           - mdb: "11.4"
-            formula: "mariadb@11.4"
             runner: macos-15-intel
             timeout: 75
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: "Install MariaDB ${{ matrix.mdb }} (Homebrew: ${{ matrix.formula }})"
+      - name: "Install MariaDB ${{ matrix.mdb }} (Homebrew)"
         run: |
           set -euo pipefail
           # openssl@3: gate 01's `make` needs <openssl/evp.h> for
           # fractalsql_enterprise.c (the SDK ships no OpenSSL headers,
           # and openssl@3 is keg-only -- the Makefile resolves the keg
           # itself via `brew --prefix openssl@3`).
-          brew install jq openssl@3 pkgconf coreutils "${{ matrix.formula }}"
+          brew install jq openssl@3 pkgconf coreutils
+          # The major itself. The versioned formula is always the one
+          # used -- the unversioned `mariadb` tracks the newest major
+          # (13.x now), so it cannot stand in for a specific one -- and
+          # the script falls back to that formula's own Homebrew bottle
+          # when Homebrew has retired it. It exports MDB_BINDIR through
+          # $GITHUB_ENV, which reaches the later steps of the job, not
+          # this one.
+          chmod +x scripts/ci/install_mdb_macos.sh
+          ./scripts/ci/install_mdb_macos.sh ${{ matrix.mdb }}
 
       - name: build_test.sh --mdb ${{ matrix.mdb }}
         run: |
           set -euo pipefail
           chmod +x build_test.sh
-          MDB_BINDIR="$(brew --prefix ${{ matrix.formula }})/bin" ./build_test.sh --mdb ${{ matrix.mdb }}
+          ./build_test.sh --mdb ${{ matrix.mdb }}
 
   linux-asan:
     name: build_test.sh --asan mdb11.4

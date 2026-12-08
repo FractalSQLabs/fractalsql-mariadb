@@ -845,7 +845,7 @@ def main() -> int:  # noqa: ANN201
         sc = (r.get("result") or {}).get("structuredContent") if r else None
         keys = (sc or {}).get("keys") if isinstance(sc, dict) else None
         check("session config: keys() lists the engine's whole key surface",
-              isinstance(keys, list) and len(keys) == 21
+              isinstance(keys, list) and len(keys) == 23
               and all(isinstance(k, dict) and "name" in k
                       and "session_overridable" in k for k in keys))
 
@@ -906,6 +906,20 @@ def main() -> int:  # noqa: ANN201
         text = str((res.get("content") or [{}])[0].get("text", ""))
         check("session config: get() refuses an operator-only key by name",
               res.get("isError") is True and "operator territory" in text)
+
+        # What generated SQL may call is the operator's: no MCP configuration tool reads or changes it.
+        r = call("fractal_config_set", {"key": "t2s_allowed_routines", "value": "app.f"}, timeout=60)
+        sc = (r.get("result") or {}).get("structuredContent") if r else None
+        check("operator only: a session cannot set t2s_allowed_routines",
+              isinstance(sc, dict) and sc.get("ok") is False)
+        for tool, args in (("fractal_config_get", {"key": "t2s_allowed_routines"}),
+                           ("fractal_daemon_config_get", {"key": "t2s_allowed_routines"}),
+                           ("fractal_daemon_config_set", {"key": "t2s_allowed_routines", "value": "app.f"})):
+            r = call(tool, args, timeout=60)
+            res = (r.get("result") or {}) if r else {}
+            text = str((res.get("content") or [{}])[0].get("text", ""))
+            check("operator only: %s refuses t2s_allowed_routines" % tool,
+                  res.get("isError") is True and "operator territory" in text)
 
         r = call("fractal_config_reset", {}, timeout=60)
         sc = (r.get("result") or {}).get("structuredContent") if r else None
@@ -1099,6 +1113,7 @@ def main() -> int:  # noqa: ANN201
     # request is genuinely in flight.
     run_shutdown_drain_phase(mcp_exe, os.environ["MCP_SERVER_CWD"], env)
     run_read_only_latch_phase(mcp_exe, os.environ["MCP_SERVER_CWD"], env)
+    run_auto_execute_phase(os.environ["MCP_SERVER_CWD"], env)
     return 1 if _failures else 0
 
 
@@ -1189,6 +1204,64 @@ def restore_daemon_plugin(mcp_exe, server_cwd, env, original: str) -> None:
                 proc.kill()
         if log is not None:
             log.close()
+
+
+def run_auto_execute_phase(server_cwd, base_env) -> None:
+    """auto_execute is the operator's switch: the default config-write mode may
+    not change it, and with it off the engine refuses a request to run generated
+    SQL even though this server lets the model ask."""
+    def session(mode, calls):
+        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "clientInfo": {"name": "auto-execute", "version": "0"}}}]
+        lines += [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": n, "arguments": a}}
+                  for i, (n, a) in enumerate(calls, start=2)]
+        env = dict(base_env, FSQL_MCP_CONFIG_WRITES=mode, FSQL_MCP_ALLOW_AUTO_EXECUTE="true")
+        with open(os.path.join(server_cwd, "mcp_auto_execute.log"), "a", encoding="utf-8") as log:
+            proc = subprocess.Popen([os.environ["MCP_SERVER_EXE"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=log, cwd=server_cwd, env=env, text=True, bufsize=1)
+            results = []
+            try:
+                for msg in lines:                       # one at a time: each call depends on the one before
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+                    got = {}
+                    end = time.monotonic() + 90
+                    while time.monotonic() < end:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if r.get("id") == msg["id"]:
+                            got = r.get("result") or {}
+                            break
+                    results.append(got)
+            finally:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=15)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
+        return results[1:]
+
+    refused = session("safe", [("fractal_daemon_config_set", {"key": "auto_execute", "value": "on"})])[0]
+    check("config writes: safe mode refuses writing auto_execute",
+          refused.get("isError") is True and "config write refused" in json.dumps(refused))
+    ask = {"question": "how many rows", "auto_execute": True}
+    off, a, b, on = session("all", [
+        ("fractal_daemon_config_set", {"key": "auto_execute", "value": "off"}),
+        ("fractal_sql_agent", ask),
+        ("fractal_agent_data_analyst", ask),
+        ("fractal_daemon_config_set", {"key": "auto_execute", "value": "on"}),
+    ])
+    check("auto_execute off: the daemon accepted the change",
+          (off.get("structuredContent") or {}).get("reloaded") is True)
+    for agent, r in (("fractal_sql_agent", a), ("fractal_agent_data_analyst", b)):
+        check("auto_execute off: %s refuses to run generated SQL" % agent,
+              r.get("isError") is True and "execution is disabled" in json.dumps(r))
+    check("auto_execute restored to on", (on.get("structuredContent") or {}).get("reloaded") is True)
 
 
 def run_read_only_latch_phase(mcp_exe, server_cwd, base_env) -> None:

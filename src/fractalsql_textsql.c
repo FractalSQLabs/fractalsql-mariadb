@@ -97,6 +97,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#else
+#include <strings.h>
+#endif
 
 #include "fractalsql.h"          /* FSQL_OK, fsql_last_error */
 #include "fractalsql_sql.h"      /* fsql_ctx, fsql_dispatch_ai, fsql_load_reasoning */
@@ -289,6 +294,8 @@ typedef struct {
     int   max_attempts;
     char  allowed_statements[24];   /* "select" | "select_insert_update" */
     bool  use_review;
+    char  auto_execute[8];          /* "off" | "on" | "strict" */
+    char  allowed_routines[4096];   /* "db.function, ..." that generated SQL may call; empty: none */
     char *http_think;
     char *http_think_provider;
     char *http_native_url;
@@ -398,6 +405,8 @@ dup_t2s_cfg(const t2s_config *from, t2s_config *to)
     snprintf(to->allowed_statements, sizeof to->allowed_statements, "%s",
              from->allowed_statements);
     to->use_review = from->use_review;
+    snprintf(to->auto_execute, sizeof to->auto_execute, "%s", from->auto_execute);
+    snprintf(to->allowed_routines, sizeof to->allowed_routines, "%s", from->allowed_routines);
     if (rc != 0) {
         free_t2s_cfg(to);
         return -1;
@@ -442,6 +451,14 @@ capture_t2s_env_fb(void)
         snprintf(g_env_fb.allowed_statements, sizeof g_env_fb.allowed_statements, "select_insert_update");
     else
         snprintf(g_env_fb.allowed_statements, sizeof g_env_fb.allowed_statements, "select");
+
+    {
+        /* unset is "on"; a value that is none of the three fails closed */
+        const char *ae = getenv("FRACTALSQL_AUTO_EXECUTE");
+        const char *v = (ae == NULL || *ae == '\0' || strcmp(ae, "on") == 0) ? "on"
+                      : strcmp(ae, "strict") == 0 ? "strict" : "off";
+        snprintf(g_env_fb.auto_execute, sizeof g_env_fb.auto_execute, "%s", v);
+    }
 
     review = getenv("FRACTALSQL_TEXT_TO_SQL_USE_REVIEW");
     g_env_fb.use_review = (review && *review && strcmp(review, "0") != 0);
@@ -501,6 +518,15 @@ fractalsql_textsql_config_value(const char *name, char *out, size_t outcap)
     out[0] = '\0';
 
     load_lock();
+    if (strcmp(name, "t2s_allowed_routines") == 0) {
+        /* copied under the lock, straight into the caller's buffer */
+        size_t n = strlen(g_cfg.allowed_routines);
+        if (n > outcap - 1) n = 0;           /* never a clipped list: a clipped name could match another */
+        memcpy(out, g_cfg.allowed_routines, n);
+        out[n] = '\0';
+        load_unlock();
+        return n ? 0 : -1;
+    }
     if (strcmp(name, "t2s_max_attempts") == 0) {
         snprintf(numbuf, sizeof numbuf, "%d", g_cfg.max_attempts);
         v = numbuf;
@@ -512,6 +538,9 @@ fractalsql_textsql_config_value(const char *name, char *out, size_t outcap)
          * so a pointer taken here could be torn or point at a value
          * that changed mid-copy. */
         snprintf(strbuf, sizeof strbuf, "%s", g_cfg.allowed_statements);
+        v = strbuf;
+    } else if (strcmp(name, "auto_execute") == 0) {
+        snprintf(strbuf, sizeof strbuf, "%s", g_cfg.auto_execute);
         v = strbuf;
     } else if (strcmp(name, "t2s_use_review") == 0) {
         v = g_cfg.use_review ? "1" : "0";
@@ -609,6 +638,11 @@ fractalsql_textsql_apply_provider(const struct fsq_provider_cfg *c)
                  c->t2s_allowed_statements);
     if (c->present & FSQL_PROV_T2S_USE_REVIEW)
         n.use_review = c->t2s_use_review;
+    /* absent from the conf: back to the boot environment's value */
+    snprintf(n.auto_execute, sizeof n.auto_execute, "%s",
+             (c->present & FSQL_PROV_AUTO_EXECUTE) ? c->auto_execute : g_env_fb.auto_execute);
+    snprintf(n.allowed_routines, sizeof n.allowed_routines, "%s",
+             (c->present & FSQL_PROV_T2S_ROUTINES) ? c->t2s_allowed_routines : "");
 
     free_t2s_cfg(&g_cfg);
     g_cfg              = n;
@@ -1650,15 +1684,249 @@ t2s_has_exec_comment(const char *sql, size_t len)
     return false;
 }
 
+/* ==================================================================== */
+/* fractal_t2s_references(sql) -> JSON STRING                           */
+/*   Every name in the statement that could be a function call or a     */
+/*   view, as [[called, backticked, part1 [, part2 [, part3]]], ...].   */
+/*   `called` is 1 when "(" follows the name. Lexical only: the caller  */
+/*   (fractal_t2s_check_routines) asks the catalog what each name is.   */
+/*   NULL when the names cannot be listed completely.                   */
+/* ==================================================================== */
+
+#define T2S_REF_PARTS     3
+#define T2S_REF_PART_MAX  256
+#define T2S_REF_OUT_MAX   (256u * 1024u)
+
+typedef struct { char *s; size_t len, cap; unsigned count; bool bad; } t2s_refs;
+
+static bool
+t2s_name_char(unsigned char c) { return isalnum(c) || c == '_' || c == '$' || c >= 0x80; }
+
+static void
+t2s_refs_put(t2s_refs *r, const char *p, size_t n)
+{
+    if (r->bad) return;
+    if (r->len + n + 1 > r->cap) {
+        size_t cap = r->cap ? r->cap : 512;
+        while (cap < r->len + n + 1) cap *= 2;
+        char *ns = cap <= 2 * T2S_REF_OUT_MAX ? realloc(r->s, cap) : NULL;
+        if (ns == NULL) { r->bad = true; return; }
+        r->s = ns; r->cap = cap;
+    }
+    memcpy(r->s + r->len, p, n);
+    r->len += n;
+    r->s[r->len] = '\0';
+}
+
+static void
+t2s_refs_add(t2s_refs *r, bool called, bool backticked, char part[][T2S_REF_PART_MAX], int nparts)
+{
+    char entry[16 + T2S_REF_PARTS * (2 * T2S_REF_PART_MAX + 4)];
+    size_t n = (size_t) snprintf(entry, sizeof entry, "[%d,%d", called ? 1 : 0, backticked ? 1 : 0);
+    for (int i = 0; i < nparts; i++) {
+        entry[n++] = ','; entry[n++] = '"';
+        for (const char *q = part[i]; *q; q++) {
+            unsigned char c = (unsigned char) *q;
+            if (c < 0x20) { r->bad = true; return; }      /* no real name holds a control byte */
+            if (c == '"' || c == '\\') entry[n++] = '\\';
+            entry[n++] = (char) c;
+        }
+        entry[n++] = '"';
+    }
+    entry[n++] = ']';
+    entry[n] = '\0';
+    if (r->s != NULL && strstr(r->s, entry) != NULL) return;       /* listed already */
+    if (r->len + n > T2S_REF_OUT_MAX || r->count >= 1000) { r->bad = true; return; }
+    if (r->count++) t2s_refs_put(r, ",", 1);
+    t2s_refs_put(r, entry, n);
+}
+
+/* Whitespace and comments. A "--" is a comment only before whitespace, a control byte or the end. */
+static size_t
+t2s_ref_gap(const char *s, size_t len, size_t i)
+{
+    for (;;) {
+        if (i < len && (isspace((unsigned char) s[i]))) { i++; continue; }
+        if (i < len && (s[i] == '#' ||
+            (s[i] == '-' && i + 1 < len && s[i + 1] == '-' &&
+             (i + 2 >= len || (unsigned char) s[i + 2] <= ' ' || s[i + 2] == 0x7f)))) {
+            while (i < len && s[i] != '\n') i++;
+            continue;
+        }
+        if (i + 1 < len && s[i] == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = i + 1 < len ? i + 2 : len;
+            continue;
+        }
+        return i;
+    }
+}
+
+/* One name part at i: bare, `quoted` or "quoted" (an identifier under ANSI_QUOTES). Returns the position
+ * after it, or i when there is none. A bare run of digits is a number, not a name. */
+static size_t
+t2s_ref_part(const char *s, size_t len, size_t i, bool escapes, char *out, bool *backticked, bool *overlong)
+{
+    size_t n = 0, j = i;
+    *backticked = false;
+    if (j < len && (s[j] == '`' || s[j] == '"')) {
+        char q = s[j++];
+        while (j < len) {
+            if (escapes && q == '"' && s[j] == '\\' && j + 1 < len) j++;
+            else if (s[j] == q) {
+                if (j + 1 < len && s[j + 1] == q) j++;
+                else break;
+            }
+            if (n + 1 < T2S_REF_PART_MAX) out[n++] = s[j]; else if (q == '`') *overlong = true;
+            j++;
+        }
+        out[n] = '\0';
+        *backticked = (q == '`');
+        return j < len ? j + 1 : len;
+    }
+    bool digits_only = true;
+    while (j < len && t2s_name_char((unsigned char) s[j])) {
+        if (!isdigit((unsigned char) s[j])) digits_only = false;
+        if (n + 1 < T2S_REF_PART_MAX) out[n++] = s[j]; else *overlong = true;
+        j++;
+    }
+    out[n] = '\0';
+    return (j == i || digits_only) ? i : j;
+}
+
+static void
+t2s_list_references(const char *s, size_t len, bool escapes, t2s_refs *r)
+{
+    char part[T2S_REF_PARTS][T2S_REF_PART_MAX];
+    size_t i = t2s_ref_gap(s, len, 0);
+    int head = 0;      /* 1 while reading the "INSERT [modifiers] [INTO]" that precedes an INSERT's table */
+    bool first_word = true;
+
+    while (i < len && !r->bad) {
+        char c = s[i];
+        if (c == '\'') {
+            for (i++; i < len; i++) {
+                if (escapes && s[i] == '\\') { i++; continue; }
+                if (s[i] == '\'') {
+                    if (i + 1 < len && s[i + 1] == '\'') { i++; continue; }
+                    i++;
+                    break;
+                }
+            }
+            i = t2s_ref_gap(s, len, i);
+            continue;
+        }
+        if (c == '@') {                     /* a variable, not a name of ours */
+            while (i < len && s[i] == '@') i++;
+            if (i < len && s[i] == '\'') continue;
+            for (;;) {
+                bool bt, over = false;
+                size_t j = t2s_ref_part(s, len, i, escapes, part[0], &bt, &over);
+                if (j == i) { while (j < len && t2s_name_char((unsigned char) s[j])) j++; }
+                i = j;
+                if (i < len && s[i] == '.') { i++; continue; }
+                break;
+            }
+            i = t2s_ref_gap(s, len, i);
+            continue;
+        }
+        if (c == '`' || c == '"' || t2s_name_char((unsigned char) c)) {
+            int nparts = 0;
+            bool backticked = false, overlong = false;
+            size_t j = t2s_ref_part(s, len, i, escapes, part[0], &backticked, &overlong);
+            if (j == i) {                    /* a number */
+                while (i < len && t2s_name_char((unsigned char) s[i])) i++;
+                i = t2s_ref_gap(s, len, i);
+                continue;
+            }
+            nparts = 1;
+            bool bare_first = (c != '`' && c != '"');
+            i = t2s_ref_gap(s, len, j);
+            while (i < len && s[i] == '.') {
+                size_t k = t2s_ref_gap(s, len, i + 1);
+                bool bt = false;
+                int slot = nparts < T2S_REF_PARTS ? nparts : T2S_REF_PARTS - 1;
+                size_t m = k;
+                /* after a dot even a run of digits can be part of a name */
+                while (m < len && t2s_name_char((unsigned char) s[m]) && isdigit((unsigned char) s[m])) m++;
+                size_t e = t2s_ref_part(s, len, k, escapes, part[slot], &bt, &overlong);
+                if (e == k) { i = m > k ? t2s_ref_gap(s, len, m) : k; break; }
+                backticked = bt;
+                if (nparts < T2S_REF_PARTS) nparts++;
+                i = t2s_ref_gap(s, len, e);
+            }
+            bool called = i < len && s[i] == '(';
+            if (head) {
+                if (nparts == 1 && bare_first &&
+                    (strcasecmp(part[0], "LOW_PRIORITY") == 0 || strcasecmp(part[0], "DELAYED") == 0 ||
+                     strcasecmp(part[0], "HIGH_PRIORITY") == 0 || strcasecmp(part[0], "IGNORE") == 0 ||
+                     strcasecmp(part[0], "INTO") == 0))
+                    continue;
+                head = 0;
+                called = false;              /* the table an INSERT writes: "t (a, b)" is a column list */
+            } else if (first_word && nparts == 1 && bare_first && strcasecmp(part[0], "INSERT") == 0 && !called) {
+                head = 1;
+                first_word = false;
+                continue;
+            }
+            first_word = false;
+            if (overlong) { r->bad = true; return; }
+            t2s_refs_add(r, called, backticked, part, nparts);
+            continue;
+        }
+        i = t2s_ref_gap(s, len, i + 1);
+    }
+}
+
 FRACTAL_EXPORT bool
-fractal_t2s_check_allowlist_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
+fractal_t2s_references_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 {
     if (args->arg_count != 1) {
-        SFS_INIT_ERROR(message,
-            "fractal_t2s_check_allowlist(sql): expected 1 argument, got %u", args->arg_count);
+        SFS_INIT_ERROR(message, "fractal_t2s_references(sql): expected 1 argument, got %u", args->arg_count);
         return true;
     }
     args->arg_type[0] = STRING_RESULT;
+    return str_out_generic_init(initid, message, 2 * T2S_REF_OUT_MAX);
+}
+
+FRACTAL_EXPORT void
+fractal_t2s_references_deinit(UDF_INIT *initid) { str_out_generic_deinit(initid); }
+
+FRACTAL_EXPORT char *
+fractal_t2s_references(UDF_INIT *initid, UDF_ARGS *args, char *result,
+                       unsigned long *length, char *is_null, char *error)
+{
+    str_out_ctx *so = (str_out_ctx *) initid->ptr;
+    t2s_refs r = { NULL, 0, 0, 0, false };
+    (void) result;
+
+    if (args->args[0] == NULL) { *is_null = 1; return NULL; }
+    if (args->lengths[0] > FRACTAL_T2S_MAX_SQL_BYTES) { *error = 1; return NULL; }
+    t2s_refs_put(&r, "[", 1);
+    /* Read both ways a string literal can end (with and without backslash escapes, the server's
+     * NO_BACKSLASH_ESCAPES mode), so that neither reading can hide a name. */
+    t2s_list_references(args->args[0], args->lengths[0], true, &r);
+    t2s_list_references(args->args[0], args->lengths[0], false, &r);
+    t2s_refs_put(&r, "]", 1);
+    if (r.bad) { free(r.s); *is_null = 1; return NULL; }
+    char *s = str_out_set(so, r.s, r.len, length);
+    free(r.s);
+    if (s == NULL) { *error = 1; return NULL; }
+    *is_null = 0;
+    return s;
+}
+
+FRACTAL_EXPORT bool
+fractal_t2s_check_allowlist_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
+{
+    if (args->arg_count != 1 && args->arg_count != 2) {
+        SFS_INIT_ERROR(message,
+            "fractal_t2s_check_allowlist(sql [, to_be_run]): expected 1 or 2 arguments, got %u", args->arg_count);
+        return true;
+    }
+    args->arg_type[0] = STRING_RESULT;
+    if (args->arg_count == 2) args->arg_type[1] = INT_RESULT;
     return str_out_generic_init(initid, message, 1024);
 }
 
@@ -1675,6 +1943,8 @@ static const char *const t2s_denied_call_prefixes[] = {
     "fractal_store_", "fractal_diversify_", "fractal_feedback_report",
     "fractal_isolate_background", "fractal_sql_agent", "fractal_agent_",
     "fractal_vectorizer_", "fractal_daemon_config_set",
+    "fractal_config_set", "fractal_config_reset", "fractal_session_close",
+    "fractal_agent_partial_fail", "fractal_index_",
     "load_file", "sleep", "benchmark", "get_lock", "release_lock",
     "sys_exec", "sys_eval", "master_pos_wait", "master_gtid_wait",
     NULL
@@ -1732,8 +2002,13 @@ t2s_skip_ws_comments_at(const char *sql, unsigned long len, unsigned long i)
 /* MariaDB's SQL: backslash escapes in strings, and the comment forms are -- followed by whitespace, #, and block comments. */
 #define T2S_DIALECT_CALCITE 0
 
+/* The functions that reach the model: also refused, under auto_execute = "strict", in a statement that is to be run. */
+static const char *const t2s_model_call_prefixes[] = {
+    "fractal_reason", "fractal_embed", "fractal_t2s_generate", "fractal_t2s_review", NULL
+};
+
 static bool
-t2s_has_denied_call(const char *sql, unsigned long len, const char **which)
+t2s_has_denied_call(const char *sql, unsigned long len, const char *const *prefixes, const char **which)
 {
     unsigned long i = 0;
     while (i < len) {
@@ -1755,9 +2030,9 @@ t2s_has_denied_call(const char *sql, unsigned long len, const char **which)
                 unsigned long j = t2s_skip_ws_comments_at(sql, len, i);
                 qname[qn] = '\0';
                 if (j < len && sql[j] == '(') {
-                    for (int k = 0; t2s_denied_call_prefixes[k] != NULL; k++) {
-                        if (strncmp(qname, t2s_denied_call_prefixes[k], strlen(t2s_denied_call_prefixes[k])) == 0) {
-                            *which = t2s_denied_call_prefixes[k];
+                    for (int k = 0; prefixes[k] != NULL; k++) {
+                        if (strncmp(qname, prefixes[k], strlen(prefixes[k])) == 0) {
+                            *which = prefixes[k];
                             return true;
                         }
                     }
@@ -1805,10 +2080,10 @@ t2s_has_denied_call(const char *sql, unsigned long len, const char **which)
              * which. */
             unsigned long j = t2s_skip_ws_comments_at(sql, len, i);
             if (j < len && sql[j] == '(') {
-                for (int k = 0; t2s_denied_call_prefixes[k] != NULL; k++) {
-                    size_t pl = strlen(t2s_denied_call_prefixes[k]);
-                    if (strncmp(name, t2s_denied_call_prefixes[k], pl) == 0) {
-                        *which = t2s_denied_call_prefixes[k];
+                for (int k = 0; prefixes[k] != NULL; k++) {
+                    size_t pl = strlen(prefixes[k]);
+                    if (strncmp(name, prefixes[k], pl) == 0) {
+                        *which = prefixes[k];
                         return true;
                     }
                 }
@@ -1893,10 +2168,24 @@ fractal_t2s_check_allowlist(UDF_INIT *initid, UDF_ARGS *args, char *result,
 
     {
         const char *denied = NULL;
-        if (t2s_has_denied_call(sql, sqllen, &denied)) {
+        if (t2s_has_denied_call(sql, sqllen, t2s_denied_call_prefixes, &denied)) {
             n = snprintf(buf, sizeof buf,
                 "statement calls %s(...), a function that changes state or "
                 "reaches outside the database, which generated SQL may not do", denied);
+            goto reject;
+        }
+    }
+
+    if (args->arg_count == 2 && args->args[1] != NULL && *(long long *) args->args[1] != 0) {
+        char mode[8];
+        const char *model = NULL;
+        load_lock();
+        snprintf(mode, sizeof mode, "%s", g_cfg.auto_execute);
+        load_unlock();
+        if (strcmp(mode, "strict") == 0 && t2s_has_denied_call(sql, sqllen, t2s_model_call_prefixes, &model)) {
+            n = snprintf(buf, sizeof buf,
+                "statement calls %s(...), which calls the model; auto_execute = \"strict\" does not permit that "
+                "in a statement to be run", model);
             goto reject;
         }
     }

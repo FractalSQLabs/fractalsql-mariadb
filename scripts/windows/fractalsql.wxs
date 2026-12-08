@@ -7,7 +7,7 @@
     -dMARIADB_MAJOR=10.6 | 10.11 | 11.4 | 12.3 (dotted, for display)
     -dMARIADB_MAJOR_TAG=10_6 | 10_11 | 11_4 | 12_3 (sanitized, for WiX IDs)
     -dSTAGE_DIR=dist\windows\staging-mdb...
-    -dMSI_VERSION=2.0.14
+    -dMSI_VERSION=2.0.15
   plus the standard candle -arch x64|arm64, which populates
   $(sys.BUILDARCH) and selects the Package Platform attribute.
 
@@ -108,7 +108,7 @@
          connector installed outside the default location is pointed at
          with a PROPERTY of the same name, passed on the command line:
 
-           msiexec /i FractalSQL-MariaDB-11.4-2.0.14-x64.msi MARIADB_CONNECTOR_HOME=D:\MariaDB\Connector
+           msiexec /i FractalSQL-MariaDB-11.4-2.0.15-x64.msi MARIADB_CONNECTOR_HOME=D:\MariaDB\Connector
 
          The launcher keeps reading the environment variable of that name
          at run time, so one name covers the install-time check and the

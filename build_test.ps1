@@ -79,7 +79,12 @@
     catalog, checked against the published rules -- driver:
     mcp\tests\mcp_conformance.py, the same file in every engine's
     repository; build_test.sh's own gate_68_mcp_conformance is the POSIX
-    twin)
+    twin), 89 work_limits_raise (a work limit RAISED from the environment
+    is the limit in force: the fingerprint call the default limit refuses
+    (n_bits x dim past 2^28) is answered under a raised limit (2^30), and
+    a value the engine refuses leaves the default standing -- the server
+    is restarted in place for each environment, exactly as build_test.sh's
+    own gate_88_work_limits does)
     -- full parity with build_test.sh's DEFAULT_GATES (01-25, 29, 31,
     32, 33, 34, 35, 36, 39, 47, 48, 49, all of 05/07/08/14-18 included
     and unconditional there too) plus its three opt-in enterprise gates
@@ -298,7 +303,7 @@ Set-Location $Here
 # ("[SKIP] N enterprise*: skipped (community edition; no fractalsql-
 # enterprise-sovereign-c.* shared lib in include/)"), instead of
 # silently omitting the opt-in gates from the transcript.
-$DefaultGates = @("01","02","03","04","05","06","07","08","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","31","32","33","34","35","36","39","40","41","42","43","44","45","47","48","49","50","51","52","55","58","60","66","68","37","38","46","53","54","56","57","59","61","62","63","64","65","69","70","71","72","73","74","75","76","77","78","79","80","81","82","83","84","85","86","87")
+$DefaultGates = @("01","02","03","04","05","06","07","08","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","31","32","33","34","35","36","39","40","41","42","43","44","45","47","48","49","50","51","52","55","58","60","66","68","37","38","46","53","54","56","57","59","61","62","63","64","65","69","70","71","72","73","74","75","76","77","78","79","80","81","82","83","84","85","86","87","89")
 $QuickGates   = @("01", "02")
 $FuzzGates    = @("30", "67")
 
@@ -2389,6 +2394,9 @@ function Gate-33-ConfGate {
         @{ extra = @("think_num_ctx = nonsense");           pattern = "provider key think_num_ctx" },
         @{ extra = @("reasoning_url = ");                   pattern = "provider key reasoning_url" },
         @{ extra = @("t2s_allowed_statements = delete");    pattern = "provider key t2s_allowed_statements" },
+        @{ extra = @("auto_execute = sometimes");           pattern = "provider key auto_execute" },
+        @{ extra = @("t2s_allowed_routines = app.price, everything"); pattern = "provider key t2s_allowed_routines" },
+        @{ extra = @("t2s_allowed_routines = app.*");       pattern = "provider key t2s_allowed_routines" },
         # The three PATH-shaped provider keys: a relative path and a
         # ".." traversal are refused at CONFIGURATION time (the
         # daemon checks the path's SHAPE, not whether the file loads),
@@ -3604,6 +3612,16 @@ COMMIT;
         Fail "31 sql_agent_savepoint: expected exactly 2 surviving rows (id=1,99), COUNT(*)=$cntTrim"
     }
 
+    # The same two outcomes under autocommit with no transaction open, where a SAVEPOINT does not last.
+    & $script:MariadbExe --host=127.0.0.1 --port=$script:Port --skip-ssl-verify-server-cert -uroot -D fractalsql_bt -e "DELETE FROM bt_sql_agent_sp WHERE id = 1;" 2>&1 | Out-Null
+    $call = "CALL fractal_sql_agent('FRACTALSQL_BT_GATE31_MARKER insert one canary row', '[`"bt_sql_agent_sp`"]', 1, TRUE, @s, @st, @r); SELECT CONCAT_WS('|', @st, (SELECT COUNT(*) FROM bt_sql_agent_sp));"
+    $ac = (& $script:MariadbExe --host=127.0.0.1 --port=$script:Port --skip-ssl-verify-server-cert -uroot -D fractalsql_bt -N -e "$call $call" 2>&1) -join " "
+    if ($ac.Trim() -eq "executed|2 execution_failed|2") {
+        Pass "31 sql_agent_savepoint: under autocommit a write reports executed and a colliding one execution_failed, and the table agrees"
+    } else {
+        Fail "31 sql_agent_savepoint: autocommit calls expected 'executed|2 execution_failed|2', got '$ac'"
+    }
+
     & $script:MariadbExe --host=127.0.0.1 --port=$script:Port --skip-ssl-verify-server-cert -uroot -D fractalsql_bt -e "DROP TABLE IF EXISTS bt_sql_agent_sp;" 2>&1 | Out-Null
     Remove-Item Env:\FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS -ErrorAction SilentlyContinue
     Restore-ReasoningPlugin
@@ -4072,10 +4090,10 @@ function Gate-49-ConfigOverlay {
     # each key's type and whether a session may override it.
     $keys = Invoke-Sql "SELECT fractal_config_keys();"
     $nkeys = ([regex]::Matches($keys, '"name":')).Count
-    if ($nkeys -eq 21) {
-        Pass "49 config_overlay: keys() lists all 21 configuration keys"
+    if ($nkeys -eq 23) {
+        Pass "49 config_overlay: keys() lists all 23 configuration keys"
     } else {
-        Fail "49 config_overlay: keys() listed $nkeys keys (expected 21): $keys"
+        Fail "49 config_overlay: keys() listed $nkeys keys (expected 23): $keys"
     }
     if ($keys -like '*"name":"think","type":"string","session_overridable":true*') {
         Pass "49 config_overlay: keys() marks the tuning keys session-overridable"
@@ -6569,6 +6587,27 @@ function Gate-52-Validators {
     Rb-ConfSet t2s_allowed_statements ""
     $null = Rb-Reload $probe
 
+    # auto_execute: strict refuses a statement to be run that calls the model; off refuses a request to run.
+    $modelSql = "'SELECT fractal_reason(1, ''q'', ''{}'')'"
+    $verdict = "SELECT CONCAT(fractal_config_get('auto_execute', CONNECTION_ID()), '|', IF(fractal_t2s_check_allowlist($modelSql, TRUE) IS NULL, 'pass', 'refused'), '|', IF(fractal_t2s_check_allowlist($modelSql, FALSE) IS NULL, 'pass', 'refused'));"
+    foreach ($mode in @('on', 'strict', 'off')) {
+        Rb-ConfSet auto_execute $mode
+        $null = Rb-Reload $probe
+        $got = (@(Rb-Mdb @("-e", $verdict)) -join "").Trim()
+        $want = if ($mode -eq 'strict') { "strict|refused|pass" } else { "$mode|pass|pass" }
+        if ($got -eq $want) { Pass "52 validators: auto_execute = $mode judges a model-calling statement as specified" }
+        else { Fail "52 validators: auto_execute = $mode expected '$want', got '$got'" }
+    }
+    # the refusal is an error, which Rb-Mdb discards: keep stderr here
+    $got = (& $script:MariadbExe --host=127.0.0.1 --port=$script:Port --skip-ssl-verify-server-cert -uroot -D fractalsql_bt -N -e "CALL fractal_sql_agent('q', NULL, 1, TRUE, @s, @st, @r);" 2>&1) -join " "
+    if ($got -match 'execution is disabled') { Pass "52 validators: auto_execute = off refuses a request to run" }
+    else { Fail "52 validators: auto_execute = off: $got" }
+    Rb-ConfSet auto_execute ""
+    $null = Rb-Reload $probe
+    $got = (@(Rb-Mdb @("-e", "SELECT fractal_config_get('auto_execute', CONNECTION_ID());")) -join "").Trim()
+    if ($got -eq 'on') { Pass "52 validators: auto_execute removed from the configuration is on again" }
+    else { Fail "52 validators: default auto_execute: '$got'" }
+
     # The audit-log payload check needs the enterprise core and a ledger.
     $lib = Rb-MockLib
     if (-not $lib) {
@@ -6800,6 +6839,27 @@ function Gate-60-ScriptedReplies {
     if ($fatal) { $bad++; if (-not $firstBad) { $firstBad = "the daemon logged a FATAL: $fatal" } }
     if ($bad -eq 0) { Pass "60 scripted_replies: $($table.Count + 1) scripted plugin replies were passed through, refused or judged as expected" }
     else { Fail "60 scripted_replies: $bad problem(s) across $($table.Count + 1) replies, first: $firstBad" }
+
+    # The stored functions generated SQL may call (t2s_allowed_routines): with a list, then without the key.
+    if (-not (Get-PythonExe)) {
+        Skip "60 scripted_replies: t2s_allowed_routines (no python found to run the driver)"
+    } else {
+        foreach ($mode in @("listed", "empty")) {
+            $list = if ($mode -eq "listed") { "fsql_rt.f_ok, fsql_rt.AGG_SUM" } else { "" }
+            Rb-ConfSet t2s_allowed_routines $list
+            if (-not (Rb-Restart @{ FSQL_SCRIPTED_REPLY = $replyFile }) -or -not (Rb-WaitOk)) {
+                Fail "60 scripted_replies: the daemon did not restart with t2s_allowed_routines ($mode)"
+                continue
+            }
+            $out = Normalize-Captured (Invoke-RoutineDriver $mode $replyFile)
+            if ($out -match 't2s routines: (\d+) checks passed, 0 failed') {
+                Pass "60 scripted_replies: t2s routines: $($Matches[1]) checks passed (t2s_allowed_routines, $mode)"
+            } else {
+                Write-Host (($out -split "`n" | Select-Object -Last 25) -join "`n")
+                Fail "60 scripted_replies: t2s_allowed_routines ($mode): see the output above"
+            }
+        }
+    }
     Rb-End
     Remove-Item -Recurse -Force $W -ErrorAction SilentlyContinue
     Remove-Item -Force $dll -ErrorAction SilentlyContinue
@@ -7117,6 +7177,14 @@ R	t2s_max_attempts	10000000
 R	t2s_max_attempts	10000001
 OK	fractalsql.t2s_max_attempts	5
 U	T2S_MAX_ATTEMPTS	5
+D	auto_execute	off
+D	auto_execute	on
+D	auto_execute	strict
+D	auto_execute	sometimes
+D	t2s_allowed_routines	app.price
+D	t2s_allowed_routines	
+D	fractalsql.t2s_allowed_routines	app.price
+U	T2S_ALLOWED_ROUTINES	app.price
 D	t2s_allowed_statements	select
 D	t2s_allowed_statements	select_insert_update
 D	t2s_allowed_statements	delete
@@ -7644,6 +7712,24 @@ function Get-MariadbCliJson {
 }
 
 # Runs one python driver with the mariadb client in its environment. Returns its output.
+# tests\mdb_t2s_routines.py takes the mode as an argument and writes the scripted plugin's reply file.
+function Invoke-RoutineDriver([string]$Mode, [string]$ReplyFile) {
+    $py = Get-PythonExe
+    $json = Get-MariadbCliJson
+    if (-not $json) { return "" }
+    $savedJson = [Environment]::GetEnvironmentVariable("FSQL_MARIADB_JSON")
+    $savedReply = [Environment]::GetEnvironmentVariable("FSQL_SCRIPTED_REPLY")
+    [Environment]::SetEnvironmentVariable("FSQL_MARIADB_JSON", $json)
+    [Environment]::SetEnvironmentVariable("FSQL_SCRIPTED_REPLY", $ReplyFile)
+    try {
+        return (& $py -I (Join-Path $Here "tests\mdb_t2s_routines.py") $Mode 2>&1 | Out-String)
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable("FSQL_MARIADB_JSON", $savedJson)
+        [Environment]::SetEnvironmentVariable("FSQL_SCRIPTED_REPLY", $savedReply)
+    }
+}
+
 function Invoke-MariadbDriver {
     param([string]$Driver, [hashtable]$Extra = @{})
     $py = Get-PythonExe
@@ -8106,7 +8192,7 @@ function Run-Gates([string[]]$Gates) {
     # through the client or drives a python driver that does. 72, 74 and 87
     # were missing from this list once, so a selection containing ONLY one
     # of them set up no cluster and reported PASS without running anything.
-    $needDb = $Gates | Where-Object { $_ -in @("02","03","04","05","06","07","08","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","31","32","33","34","35","36","39","40","42","43","44","45","47","48","49","50","51","52","55","58","60","66","68","72","74","78","79","80","81","82","83","84","86","87") }
+    $needDb = $Gates | Where-Object { $_ -in @("02","03","04","05","06","07","08","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","31","32","33","34","35","36","39","40","42","43","44","45","47","48","49","50","51","52","55","58","60","66","68","72","74","78","79","80","81","82","83","84","86","87","89") }
     if ($needDb) {
         $rc = Mdb-Setup $MdbMajor
         if ($rc -eq 1) { Skip "MariaDB $MdbMajor runtime gates (mariadbd.exe not found, pass -MdbDir)"; return }
@@ -8221,6 +8307,12 @@ O	select * from bt_customers into outfile '/tmp/y'
 P	SELECT 'into outfile' AS s
 F	SELECT LOAD_FILE('/etc/passwd')
 F	SELECT SLEEP(5)
+F	SELECT fractal_config_set('reasoning_model', 'x', 1)
+F	SELECT fractal_config_reset(1)
+F	SELECT fractal_session_close(1)
+F	SELECT fractal_agent_partial_fail(1, 'on')
+F	SELECT fractal_index_op('{}')
+P	SELECT fractal_config_get('reasoning_model', 1)
 F	SELECT BENCHMARK(1000000, MD5('a'))
 T	DO SLEEP(1)
 T	SET @a = 1
@@ -8437,6 +8529,48 @@ function Gate-85-OomSweep {
     Skip '85 oom_sweep (Linux only: it needs LD_PRELOAD and signals, which Windows has no equivalent of)'
 }
 
+# build_test.sh gate 89: a work limit RAISED from the environment is the limit in force. The engine
+# holds the limits process-wide and reads them once, when the extension is loaded, so they are set in
+# the server's environment and the server is restarted to pick them up. The probe is the fingerprint,
+# whose cost is n_bits x dim: 70000 bits over 4096 values is past the default limit (2^28) and inside
+# a raised one (2^30), so the same call is refused by the default and answered by the raised limit.
+# A value the engine refuses leaves the default standing, so the call stays refused.
+function Gate-89-WorkLimitsRaise {
+    $q = "SELECT JSON_LENGTH(fractal_state_fingerprint(CONCAT(REPEAT('0.5,',4095),'0.5'), 70000, 0.0));"
+    $plugin = "$script:PlugDir\fractalsql-reasoning-http.dll"
+    # the default limit refuses the call
+    $r = Mdb-Sql $q
+    if ($r -eq 'NULL') { Pass '89 work_limits_raise: the default limit refuses the fingerprint' }
+    else { Fail "89 work_limits_raise: the default limit did not refuse the fingerprint -- got '$r'" }
+    # a raised limit accepts it: the server is restarted with the variable
+    $env:FRACTALSQL_FINGERPRINT_WORK_LIMIT = '1073741824'
+    if ((Restart-ReasoningPluginInPlace $plugin) -ne 0) {
+        Fail '89 work_limits_raise: could not restart the server with FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824'
+        Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+        Restart-ReasoningPluginInPlace $plugin | Out-Null
+        return
+    }
+    $r = Mdb-Sql $q
+    if ($r -eq '8750') { Pass '89 work_limits_raise: a raised fingerprint work limit accepts the call the default refuses' }
+    else { Fail "89 work_limits_raise: a raised fingerprint work limit did not accept the call -- got '$r'" }
+    # a value the engine refuses leaves the default standing
+    $env:FRACTALSQL_FINGERPRINT_WORK_LIMIT = 'notanumber'
+    if ((Restart-ReasoningPluginInPlace $plugin) -ne 0) {
+        Fail '89 work_limits_raise: could not restart the server with an invalid FRACTALSQL_FINGERPRINT_WORK_LIMIT'
+        Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+        Restart-ReasoningPluginInPlace $plugin | Out-Null
+        return
+    }
+    $r = Mdb-Sql $q
+    if ($r -eq 'NULL') { Pass '89 work_limits_raise: a limit the engine refuses leaves the default standing' }
+    else { Fail "89 work_limits_raise: a limit the engine refuses changed the default -- got '$r'" }
+    # restore a clean server environment for the later gates
+    Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+    if ((Restart-ReasoningPluginInPlace $plugin) -ne 0) {
+        Fail '89 work_limits_raise: could not restart the server to restore the clean baseline environment'
+    }
+}
+
             switch ($g) {
                 "02" { Gate-02-Smoke }
                 "03" { Gate-03-SchemaContext }
@@ -8451,6 +8585,7 @@ function Gate-85-OomSweep {
                 "83" { Gate-83-LedgerPayloads }
                 "84" { Gate-84-IdEmission }
                 "87" { Gate-87-ApiFunc }
+                "89" { Gate-89-WorkLimitsRaise }
                 "86" { Gate-86-KitMutation }
                 # These three need no cluster (69 reads .sig files off disk,
                 # 70 compiles and runs a unit test, 85 skips itself), but

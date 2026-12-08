@@ -41,6 +41,7 @@ SELECT fractal_t2s_config();
 SELECT fractal_t2s_generate();
 SELECT fractal_t2s_review();
 SELECT fractal_t2s_check_allowlist();
+SELECT fractal_t2s_references();
 SELECT fractal_diversify_enable();
 SELECT fractal_diversify_disable();
 SELECT fractal_diversify_set_params();

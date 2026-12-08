@@ -80,6 +80,8 @@ on that tier's *next* call.
 | `think_num_ctx` | no | — | Ollama-native context-window cap. Must be an integer in `1`–`10000000`. |
 | `t2s_max_attempts` | no | `2` | Text-to-SQL GENERATE retry budget, clamped to `1`–`10`. |
 | `t2s_allowed_statements` | no | `select` | Exactly `select` or `select_insert_update` (the latter permits writes). |
+| `auto_execute` | no | `on` | `off`, `on` or `strict`: what a request to run model-written SQL may do (see the text-to-SQL guide). |
+| `t2s_allowed_routines` | no | empty | The stored functions model-written SQL may call: `database.function` entries separated by commas, no wildcards (see the [text-to-SQL guide](text-to-sql-setup.md#stored-functions-in-generated-sql)). |
 | `t2s_use_review` | no | off | Add the text-to-SQL REVIEW pass. |
 | `enterprise_lib` | no | — | Path to the FractalSQL Enterprise library. Must be an absolute path with no `..` segments. |
 | `enterprise_ledger_path` | no | — | Ledger file path (opens per operation, so it can be swapped live). Must be an absolute path with no `..` segments. |
@@ -168,7 +170,7 @@ The refused keys, and why:
 | `reasoning_url`, `embed_url`, `think_native_url` | where the daemon's outbound traffic (and its bearer token) goes -- a session that could re-point the URL could exfiltrate the operator's token |
 | `reasoning_token`, `enterprise_ledger_key` | the operator's own credentials -- a session never reads or replaces them |
 | `reasoning_allow_plaintext`, `enterprise_require_signature` | transport-posture flags the operator set deliberately |
-| `think_provider`, `t2s_allowed_statements` | routing and capability widening |
+| `think_provider`, `t2s_allowed_statements`, `auto_execute`, `t2s_allowed_routines` | routing and capability widening |
 
 A secret's value is never returned: `fractal_config_get` reports
 `'<redacted>'` when it is configured and `'<unset>'` when it is not.
@@ -290,8 +292,9 @@ takes effect with a `fractalsqld` restart.
   specific (a deliberate file edit is operator intent): an unknown key is
   a WARN that names the key; `t2s_max_attempts` outside `1`–`10`,
   `t2s_allowed_statements` anything but `select` or
-  `select_insert_update`, `think_num_ctx` outside `1`–`10000000`, and
-  empty values are each refused by name (the environment fallback, by
+  `select_insert_update`, `think_num_ctx` outside `1`–`10000000`,
+  `t2s_allowed_routines` that is not a list of `database.function` names, a
+  line longer than 8190 bytes, and empty values are each refused by name (the environment fallback, by
   contrast, stays
   silent-clamping, as before). Two deliberate exceptions: `enterprise_lib`
   cannot be changed live *while an enterprise library is already loaded* —

@@ -16,7 +16,7 @@
 # run the UDF bodies the shim forwards calls to.
 
 Name:           fractalsql-mariadb
-Version:        2.0.14
+Version:        2.0.15
 Release:        1%{?dist}
 Summary:        FractalSQL UDF for MariaDB (10.6 / 10.11 / 11.4 LTS / 12.3 LTS)
 
@@ -131,6 +131,47 @@ systemctl enable --now fractalsqld.service >/dev/null 2>&1 || true
 %dir %attr(0750,fractalsql,fractalsql) %{confdir}
 
 %changelog
+* Tue Dec 08 2026 FractalSQLabs - 2.0.15-1
+- Work limits are configurable: the search, subset, periodogram, fingerprint
+  and geometry bounds are read from the environment when the engine loads
+  (FRACTALSQL_SEARCH_WORK_LIMIT and its siblings), each has a ceiling above
+  its default, and a call that would exceed one is refused before the work
+  starts.
+- Work limits are recorded in the audit chain, one entry per limit whose
+  value differs from its default, so a change of bound is attributable from
+  the chain alone.
+- A new auto_execute setting decides what a model-written statement may do:
+  off refuses to run it at all, on (the default) runs it, and strict runs it
+  but refuses the functions that call the model while it runs.
+- A statement the model wrote may read, and with select_insert_update it may
+  also insert and update. In both modes it is refused when it calls, by name,
+  a function that changes FractalSQL's state, or a server function that
+  reaches outside the query.
+- A statement that calls a stored function is refused, whether called
+  directly or through a view, unless the operator listed it in
+  t2s_allowed_routines -- a new operator-only setting naming the stored
+  functions generated SQL may call.
+- A refusal now quotes the bound that is enabled, instead of a fixed number
+  compiled into the engine.
+- Every audit entry carries its actor attribution in the same shape, whatever
+  its type.
+- auto_execute is listed in the MCP server's configuration surface;
+  t2s_allowed_routines is operator territory, so a tool call can neither read
+  nor set it.
+- Documentation: a new "What a call may cost" section names every bound, its
+  default and its ceiling; the generated-SQL guide explains the three
+  auto_execute values and the stored functions generated SQL may call; the
+  daemon's configuration reference names each setting and what it refuses.
+- Demo clean up after runs: the chunking demo drops the vectorizer and the
+  index it created, and the business-intelligence demo drops the temporary
+  table it left behind.
+- The third-party notices now include fdlibm, with the updated engine links.
+- MCP server: a cancel now reaches only the call the cancelling client made,
+  so two clients using the same request id no longer cancel each other's
+  calls.
+- The engine is updated to core 2026-11-28 and the reasoning provider to
+  1.4.4, for every supported platform.
+
 * Mon Nov 24 2026 FractalSQLabs - 2.0.14-1
 - Version bump to 2.0.14.
 

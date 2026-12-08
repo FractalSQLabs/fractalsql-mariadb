@@ -19,10 +19,14 @@ ARG FSQL_TEST_TIMEOUT_MULT=1
 # "" (default) | "asan" | "ubsan": passed through to build_test.sh as
 # --asan/--ubsan.
 ARG FSQL_SAN_MODE=""
+# "" (default) | a gate number: runs that one gate instead of the whole
+# matrix, for a quick check of a single change in the container.
+ARG FSQL_GATE=""
 FROM mariadb:${MDB_MAJOR}
 ARG MDB_MAJOR
 ARG FSQL_TEST_TIMEOUT_MULT
 ARG FSQL_SAN_MODE
+ARG FSQL_GATE
 
 USER root
 # libcurl4: fractalsql-reasoning-http.so (dlopen'd by the reasoning-tier
@@ -78,11 +82,15 @@ USER mysql
 ENV MDB_MAJOR=${MDB_MAJOR}
 ENV FSQL_TEST_TIMEOUT_MULT=${FSQL_TEST_TIMEOUT_MULT}
 
+# A single gate does not run gate 01, and the runner does not build the service when
+# nothing is built yet, so a tree that already carries a service/build would be tested
+# with a stale binary rather than the source. Build it here, so the gate runs the code.
 RUN chmod +x build_test.sh \
+ && if [ -n "${FSQL_GATE}" ]; then make -C service all || exit 1; fi \
  && case "${FSQL_SAN_MODE}" in \
-      asan)  ./build_test.sh --mdb "${MDB_MAJOR}" --asan ;; \
-      ubsan) ./build_test.sh --mdb "${MDB_MAJOR}" --ubsan ;; \
-      *)     ./build_test.sh --mdb "${MDB_MAJOR}" ;; \
+      asan)  ./build_test.sh --mdb "${MDB_MAJOR}" --asan ${FSQL_GATE:+--gate "$FSQL_GATE"} ;; \
+      ubsan) ./build_test.sh --mdb "${MDB_MAJOR}" --ubsan ${FSQL_GATE:+--gate "$FSQL_GATE"} ;; \
+      *)     ./build_test.sh --mdb "${MDB_MAJOR}" ${FSQL_GATE:+--gate "$FSQL_GATE"} ;; \
     esac
 
 # Parity suite (service/tests/parity.sh): every UDF in

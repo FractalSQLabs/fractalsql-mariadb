@@ -78,6 +78,8 @@
 #define FSQL_PROV_ENT_LEDGER_PATH     (1u << 15)
 #define FSQL_PROV_ENT_LEDGER_KEY      (1u << 16)
 #define FSQL_PROV_ENT_REQUIRE_SIG     (1u << 17)
+#define FSQL_PROV_AUTO_EXECUTE        (1u << 18)
+#define FSQL_PROV_T2S_ROUTINES        (1u << 19)
 
 struct fsq_provider_cfg {
     uint32_t present;   /* FSQL_PROV_* bits for keys present in the conf */
@@ -99,6 +101,8 @@ struct fsq_provider_cfg {
     long        t2s_max_attempts;   /* daemon-validated [1,10] */
     const char *t2s_allowed_statements;  /* "select" | "select_insert_update" (daemon-validated) */
     bool        t2s_use_review;
+    const char *auto_execute;            /* "off" | "on" | "strict" (daemon-validated) */
+    const char *t2s_allowed_routines;    /* "db.function, ..." (daemon-validated) */
 
     const char *enterprise_lib;
     const char *enterprise_ledger_path;

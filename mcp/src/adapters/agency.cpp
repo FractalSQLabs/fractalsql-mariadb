@@ -46,7 +46,9 @@ namespace fsqlmcp
             "auto_execute defaults to false and is never defaulted for you: pass true "
             "explicitly to run the generated SQL - it will execute under whatever "
             "account this MCP server's connection was opened as, so point that "
-            "connection at a least-privilege account.";
+            "connection at a least-privilege account. The operator setting auto_execute in "
+            "fractalsqld.conf can refuse execution (off) or refuse a generated statement that "
+            "calls the model (strict).";
         // Partial-result note, appended ONLY to the tools whose
         // engine implementation composes a data step plus the final fractal_reason
         // call (the 13 reasoning domain agents + search_agent + rag_agent, whose
@@ -438,7 +440,7 @@ namespace fsqlmcp
                   StrArray( "table_names", false, "omit to auto-discover all visible tables" ),
                   Int( "max_retries", false, "", 2 ),
                   Str( "context", false, "", "{}" ),
-                  Bool_( "auto_execute", false, "Default false: only generate and validate the SQL. true is an explicit opt-in to run the generated SQL under this connection's account and analyse the result.", false ) },
+                  Bool_( "auto_execute", false, "Default false: only generate and validate the SQL. true is an explicit opt-in to run the generated SQL under this connection's account and analyse the result. The operator setting auto_execute in fractalsqld.conf can refuse execution (off) or refuse a generated statement that calls the model (strict).", false ) },
                 [ &db, tableNameArg, intArg, strReq ]( const Json& a, CallCtx& )
                 {
                     // Running the generated SQL is an explicit per-call opt-in.

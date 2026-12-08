@@ -25,4 +25,5 @@ SELECT fractal_vector_quantize_int8('[0.1,-0.5,1]'), fractal_vector_quantize_bin
 SELECT fractal_edition(), fractal_version();
 SELECT fractal_t2s_check_allowlist('SELECT 1');
 SELECT fractal_t2s_check_allowlist('DROP TABLE x');
+SELECT fractal_t2s_references('SELECT app.f(1), `v`.a FROM `v` WHERE b = \'g()\'');
 SELECT fractal_t2s_config();

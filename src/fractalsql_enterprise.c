@@ -3328,6 +3328,10 @@ fractal_audit_log(UDF_INIT *initid, UDF_ARGS *args, char *is_null, char *error)
     if (args->args[0] == NULL) { *is_null = 1; return 0; }
     if (!ensure_enterprise_lib()) { *is_null = 1; return 0; }
 
+    /* The work limits in force are recorded with the first entry the chain
+     * takes: a change of a bound is then attributable from the chain alone. */
+    fsql_record_work_limits_once();
+
     const char *type_s   = args->args[0];
     size_t      type_len = args->lengths[0];
     const char *payload  = (args->args[1] != NULL) ? args->args[1] : "null";
