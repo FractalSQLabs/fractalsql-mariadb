@@ -68,7 +68,11 @@ verdict() {   # verdict LABEL ours... -- xml...
 SHIM="$ROOT/service/build/fractalsql.so"; FSQLD="$ROOT/service/build/fractalsqld"
 need_build() {
   [ -n "${BUILT:-}" ] && return 0
-  if [ ! -x "$FSQLD" ] || [ ! -f "$SHIM" ]; then nice make -C "$ROOT" >"$W/make.log" 2>&1; fi
+  # A shim or daemon left behind by a sanitizer run is instrumented, and the tools that
+  # load it are not: the run would test the wrong binary. The objects go with them, so
+  # what is built here is plain whatever an earlier run left in the tree.
+  rm -f "$SHIM" "$FSQLD" "$ROOT"/service/build/daemon/*.o
+  nice make -C "$ROOT/service" >"$W/make.log" 2>&1
   { [ -x "$FSQLD" ] && [ -f "$SHIM" ]; } || { fail "no fractalsqld / shim built (make: see $W/make.log)"; return 1; }
   BUILT=1
 }

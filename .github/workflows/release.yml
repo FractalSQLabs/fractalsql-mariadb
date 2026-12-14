@@ -191,7 +191,7 @@ jobs:
               VERSION=$(docker exec "${M}" ${MC} -N -B -e \
                   "SELECT fractal_version();")
               echo "[${TAG}] version: ${VERSION}"
-              test "${VERSION}" = "2.0.15"
+              test "${VERSION}" = "2.0.16"
 
               # Convergence sanity check. query = (0.6, 0.8), objective
               # is cosine distance. Cosine distance is magnitude-
@@ -423,11 +423,10 @@ jobs:
   # community-sovereign-c.a into the daemon, the same vendored core
   # archive the Linux build links.
   #
-  # Each architecture is built natively on its own runner: macos-15 (Apple Silicon) for arm64 and macos-15-intel
-  # for x86_64. macos-15-intel is GitHub's last Intel image (available until August 2027, per
-  # actions/runner-images#13045); when it goes, so does the Intel macOS package. Native builds mean each leg uses
-  # its own Homebrew (/opt/homebrew or /usr/local) for Connector/C and OpenSSL, so the MCP server links them
-  # dynamically on both. The vendored core archive is a real per-arch static lib, linked into the daemon.
+  # Both architectures build on macos-15 (Apple Silicon). x86_64 is a cross build whose binaries run under Rosetta:
+  # Homebrew publishes no new Intel bottles, so OpenSSL (scripts/ci/build_openssl_x86_64.sh) and the MCP server's
+  # Connector/C (scripts/macos/build-mcp.sh) are built from source. The vendored core archive is a real per-arch
+  # static lib, linked into the daemon.
   #
   # `brew install mariadb-connector-c` supplies mysql.h (UDF headers)
   # only, no client library is linked. plugin_dir varies across
@@ -446,7 +445,7 @@ jobs:
         include:
           - arch: x86_64
             platform_tag: osx_amd64
-            runner: macos-15-intel
+            runner: macos-15
           - arch: arm64
             platform_tag: osx_arm64
             runner: macos-15
@@ -463,7 +462,15 @@ jobs:
           # openssl@3 for fractalsql_enterprise.c's Ed25519 signature
           # check (the macOS SDK ships no OpenSSL headers; linked
           # statically into the daemon in the build step below).
-          brew install mariadb-connector-c pkg-config openssl@3
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+              # Cross build: the arm64 keg supplies the headers only; OpenSSL is built for x86_64.
+              brew install mariadb-connector-c pkg-config cmake
+              bash scripts/ci/build_openssl_x86_64.sh
+              echo "OPENSSL_DIR=/usr/local/opt/openssl@3" >> "$GITHUB_ENV"
+          else
+              brew install mariadb-connector-c pkg-config openssl@3
+              echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          fi
           # mariadb-connector-c is keg-only (homebrew-core #196747):
           # nothing is linked into the default prefix, so its
           # libmariadb.pc is not on pkg-config's default search path
@@ -484,8 +491,6 @@ jobs:
       - name: Build fractalsql.so (shim) and fractalsqld (daemon)
         run: |
           set -euo pipefail
-          # Native on both runners, so the runner's own Homebrew keg has the right architecture.
-          OPENSSL_DIR="$(brew --prefix openssl@3)"
           MDB_CFLAGS="$(pkg-config --cflags libmariadb)"
           echo "MDB_CFLAGS: ${MDB_CFLAGS}"
           echo "OPENSSL_DIR: ${OPENSSL_DIR}"
@@ -502,15 +507,13 @@ jobs:
           cp service/build/fractalsqld "${OUT_DIR}/fractalsqld"
           ls -l "${OUT_DIR}/fractalsql.so" "${OUT_DIR}/fractalsqld"
 
-      # The MCP server (scripts/macos/build-mcp.sh), built natively on each runner. It links the runner's Homebrew
-      # mariadb-connector-c and openssl@3 dynamically, so Homebrew patches both and they need to be installed at run
-      # time. Nothing from either library is shipped in the zip.
+      # The MCP server (scripts/macos/build-mcp.sh). arm64 links Homebrew's mariadb-connector-c and openssl@3
+      # dynamically. x86_64 is a cross build with both linked in, so it needs only the system at run time.
       - name: Build fractalsql-mariadb-mcp
         run: |
           set -euo pipefail
-          OPENSSL_DIR="$(brew --prefix openssl@3)"
           bash scripts/macos/build-mcp.sh "${{ matrix.arch }}" "${OPENSSL_DIR}" "dist/${{ matrix.platform_tag }}/fractalsql-mariadb-mcp"
-          # Each binary runs natively on its own runner.
+          # The x86_64 binary runs under Rosetta.
           "dist/${{ matrix.platform_tag }}/fractalsql-mariadb-mcp" --version
           "dist/${{ matrix.platform_tag }}/fractalsql-mariadb-mcp" --list-tools | head -3
 
@@ -666,7 +669,7 @@ jobs:
           fi
           install -m 0755 scripts/macos/install.sh "${STAGE}/install.sh"
           cat > "${STAGE}/README.txt" <<EOF
-          fractalsql-mariadb 2.0.15 Community (${{ matrix.platform_tag }})
+          fractalsql-mariadb 2.0.16 Community (${{ matrix.platform_tag }})
 
           Unsigned, for macOS. Compatible with MariaDB 10.6 / 10.11 /
           11.4 LTS / 12.3 LTS via Homebrew.

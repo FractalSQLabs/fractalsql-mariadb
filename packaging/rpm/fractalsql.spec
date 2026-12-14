@@ -16,7 +16,7 @@
 # run the UDF bodies the shim forwards calls to.
 
 Name:           fractalsql-mariadb
-Version:        2.0.15
+Version:        2.0.16
 Release:        1%{?dist}
 Summary:        FractalSQL UDF for MariaDB (10.6 / 10.11 / 11.4 LTS / 12.3 LTS)
 
@@ -131,6 +131,14 @@ systemctl enable --now fractalsqld.service >/dev/null 2>&1 || true
 %dir %attr(0750,fractalsql,fractalsql) %{confdir}
 
 %changelog
+* Mon Dec 14 2026 FractalSQLabs - 2.0.16-1
+- MCP server: the stdio and HTTP transports ignore SIGPIPE, so a client that
+  hangs up before reading a reply no longer takes the server down.
+- Docker image build: installing the build dependencies retries when a package
+  mirror is briefly inconsistent.
+- The MCP server's configuration surface and its tool catalog are unchanged in
+  this release.
+
 * Tue Dec 08 2026 FractalSQLabs - 2.0.15-1
 - Work limits are configurable: the search, subset, periodogram, fingerprint
   and geometry bounds are read from the environment when the engine loads

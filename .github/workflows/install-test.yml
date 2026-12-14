@@ -193,7 +193,7 @@ jobs:
           VERSION=\$(mariadb -N -B -e "SELECT fractal_version()" | tr -d '\r')
           echo "edition=\$EDITION version=\$VERSION"
           test "\$EDITION" = "Community"
-          test "\$VERSION" = "2.0.15"
+          test "\$VERSION" = "2.0.16"
 
           # End-to-end fractal_sfs_converge smoke. Trivial 4-row corpus, query
           # equals row 0; expect a JSON document with dim/n_corpus/top_k.
@@ -529,7 +529,7 @@ jobs:
           VERSION=\$(mariadb -N -B -e "SELECT fractal_version()" | tr -d '\r')
           echo "edition=\$EDITION version=\$VERSION"
           test "\$EDITION" = "Community"
-          test "\$VERSION" = "2.0.15"
+          test "\$VERSION" = "2.0.16"
 
           RESULT=\$(mariadb -N -B -e "SELECT fractal_sfs_converge('1,0,0,0;0.9,0.1,0,0;0,1,0,0;0,0,1,0', '1,0,0,0', 2, '{}')")
           echo "fractal_sfs_converge result (first 200 chars): \${RESULT:0:200}"
@@ -667,7 +667,7 @@ jobs:
           VERSION=$(mariadb -N -B -e "SELECT fractal_version();")
           echo "edition=${EDITION} version=${VERSION}"
           test "${EDITION}" = "Community"
-          test "${VERSION}" = "2.0.15"
+          test "${VERSION}" = "2.0.16"
 
           RESULT=$(mariadb -N -B -e "SELECT fractal_sfs_converge('1,0,0,0;0.9,0.1,0,0;0,1,0,0;0,0,1,0', '1,0,0,0', 2, '{}');")
           echo "$RESULT" | grep -q '"dim":4' || { echo "FAIL: missing dim:4"; exit 1; }
@@ -806,31 +806,40 @@ jobs:
   # automated on macOS: package detection, idempotent UDF/procedure
   # registration, and the "already registered" pause + -ForceReinstall.
   # The mock-LLM round-trip is covered by easy-install-linux instead.
-  # Intel macOS, built natively on macos-15-intel the way release.yml builds it: the MCP server links Homebrew's
-  # mariadb-connector-c and openssl@3 dynamically and needs nothing else outside the system.
+  # Intel macOS, cross-built on Apple Silicon the way release.yml builds it and run under Rosetta. The shim and the
+  # daemon are built for x86_64; the MCP server carries Connector/C and OpenSSL inside it and needs only the system.
   macos-mcp-intel:
-    name: macOS Intel (x86_64) MCP build
-    runs-on: macos-15-intel
+    name: macOS Intel (x86_64) build
+    runs-on: macos-15
     timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: Install Homebrew libraries
-        run: brew install mariadb-connector-c pkg-config openssl@3
+      - name: Install build tools, MariaDB headers and an x86_64 OpenSSL
+        run: |
+          set -euo pipefail
+          brew install mariadb-connector-c pkg-config cmake
+          echo "PKG_CONFIG_PATH=$(brew --prefix mariadb-connector-c)/lib/pkgconfig" >> "$GITHUB_ENV"
+          bash scripts/ci/build_openssl_x86_64.sh
+
+      - name: Build the shim and the daemon for x86_64
+        run: |
+          set -euo pipefail
+          make -C service clean
+          make -C service FSQ_PLATFORM=darwin-x86_64 FSQ_ARCH_FLAGS="-arch x86_64" \
+              FSQ_OPENSSL_DIR=/usr/local/opt/openssl@3 MDB_CFLAGS="$(pkg-config --cflags libmariadb)" all scan
+          for f in service/build/fractalsql.so service/build/fractalsqld; do
+              lipo -info "${f}" | tee /dev/stderr | grep -q x86_64 || { echo "FAIL: ${f} is not x86_64"; exit 1; }
+          done
 
       - name: Build fractalsql-mariadb-mcp for x86_64
         run: |
           set -euo pipefail
-          bash scripts/macos/build-mcp.sh x86_64 "$(brew --prefix openssl@3)" "${RUNNER_TEMP}/fractalsql-mariadb-mcp"
           B="${RUNNER_TEMP}/fractalsql-mariadb-mcp"
+          bash scripts/macos/build-mcp.sh x86_64 /usr/local/opt/openssl@3 "${B}"
           lipo -info "${B}" | tee /dev/stderr | grep -q x86_64 || { echo "FAIL: not an x86_64 binary"; exit 1; }
-          LIBS="$(otool -L "${B}" | tail -n +2 | awk '{print $1}')"
-          echo "${LIBS}"
-          echo "${LIBS}" | grep -q 'openssl@3/lib/libssl' || { echo "FAIL: libssl is not linked dynamically"; exit 1; }
-          echo "${LIBS}" | grep -q 'libmariadb' || { echo "FAIL: libmariadb is not linked dynamically"; exit 1; }
-          if echo "${LIBS}" | grep -v -E '^(/usr/lib/|/System/Library/|.*/opt/openssl@3/lib/lib(ssl|crypto)|.*/opt/mariadb-connector-c/lib/)' | grep -q .; then
-              echo "FAIL: the binary depends on a library other than openssl@3, Connector/C and the system's own"; exit 1
-          fi
           "${B}" --version
 
   easy-install-macos:
@@ -876,7 +885,19 @@ jobs:
           MARIADB_BIN="$(brew --prefix mariadb)/bin/mariadb" /tmp/fsql-stage/install.sh
           test -f "$(mariadb -N -B -e 'SELECT @@plugin_dir;')/fractalsql.so"
           test -x /usr/local/libexec/fractalsql/fractalsqld
-          test -S /usr/local/var/run/fractalsql/fractalsqld.sock
+          # launchctl returns before the daemon has bound its socket: wait for it,
+          # and show the daemon's log if it never appears.
+          SOCK=/usr/local/var/run/fractalsql/fractalsqld.sock
+          for i in $(seq 1 30); do
+              test -S "${SOCK}" && break
+              sleep 1
+          done
+          if ! test -S "${SOCK}"; then
+              echo "FAIL: fractalsqld did not create ${SOCK}"
+              cat /usr/local/var/log/fractalsql/fractalsqld.log || true
+              launchctl print "gui/$(id -u)/com.fractalsqlabs.fractalsqld" || true
+              exit 1
+          fi
 
       - name: Run easy_install.sh wizard (provider skip)
         run: |

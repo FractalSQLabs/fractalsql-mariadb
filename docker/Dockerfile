@@ -68,18 +68,25 @@ ARG EXT_LDFLAGS="-static-libgcc -Wl,--gc-sections -Wl,--strip-all -Wl,--exclude-
 FROM ${BASE_IMAGE} AS builder
 # Package list sorted, so a diff between two builds of this file is
 # readable and an added dependency is obvious.
-RUN dnf install -y --setopt=install_weak_deps=False --enablerepo=crb \
-        binutils \
-        file \
-        gcc \
-        gcc-c++ \
-        libstdc++-static \
-        mariadb-connector-c-devel \
-        make \
-        openssl-devel \
-        pkgconf-pkg-config \
-        python3 \
- && dnf clean all
+RUN for attempt in 1 2 3 4 5; do \
+        dnf install -y --setopt=install_weak_deps=False --nobest --enablerepo=crb \
+            binutils \
+            file \
+            gcc \
+            gcc-c++ \
+            libstdc++-static \
+            mariadb-connector-c-devel \
+            make \
+            openssl-devel \
+            pkgconf-pkg-config \
+            python3 \
+        && break ; \
+        echo "dnf install failed (attempt ${attempt}): refreshing the metadata and retrying" ; \
+        dnf clean all ; sleep 20 ; \
+    done ; \
+    rpm -q openssl-devel >/dev/null \
+    || { echo "ERROR: openssl-devel could not be installed from the mirror" >&2 ; exit 1 ; } ; \
+    dnf clean all
 
 WORKDIR /build
 COPY src/                /build/src/

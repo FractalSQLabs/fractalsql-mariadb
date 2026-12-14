@@ -169,7 +169,7 @@ CREATE FUNCTION fractal_index_op   RETURNS STRING SONAME 'fractalsql.so';
 -- fractal_edition() -> 'Community'
 CREATE FUNCTION fractal_edition RETURNS STRING SONAME 'fractalsql.so';
 
--- fractal_version() -> '2.0.15'
+-- fractal_version() -> '2.0.16'
 CREATE FUNCTION fractal_version RETURNS STRING SONAME 'fractalsql.so';
 
 -- ---------------------------------------------------------------------
